@@ -15,8 +15,10 @@ reveal in Finder) without doing any image editing itself.
 - **hash-wasm** — content hashing, so a moved/renamed file keeps its tags
 - **pdfkit** — contact-sheet PDF export
 
-Thumbnails and TIFF previews are produced with macOS's built-in `sips`, so
-those currently require macOS.
+- **Rust** (optional) — native addon for thumbnails and metadata stripping
+
+Thumbnails and TIFF previews fall back to macOS's built-in `sips`, and rotation
+uses `sips` and `jpegtran` (`brew install jpeg-turbo`), so the app requires macOS.
 
 ## Getting started
 
@@ -25,11 +27,40 @@ pnpm install
 pnpm start
 ```
 
-`pnpm dist` builds an unpacked macOS app into `dist/` (electron-builder).
+`pnpm dist` compiles the Rust addon, then builds an unpacked macOS app into
+`dist/` (electron-builder). It needs Rust 1.100+.
 
 On first launch, choose a folder (or use the `~/Pictures` shortcut) — Retriever
 starts watching it immediately and the grid fills in as files are found.
 There's no import step: point it at a folder and it just shows what's there.
+
+## Rust addon
+
+`native/` is a small Node-API addon ([napi-rs](https://napi.rs)):
+
+```
+native/
+  src/lib.rs          # Node bindings only
+  src/metadata.rs     # JPEG/PNG metadata stripping
+  src/thumbnail.rs    # decode, orient, resize (JPEG, PNG, TIFF, WebP)
+```
+
+It needs Rust 1.100+ (via [rustup](https://rustup.rs)). From the repo root:
+
+```bash
+pnpm build:native                                       # build src/main/retriever_native.node
+cargo test --locked --manifest-path native/Cargo.toml   # unit tests
+```
+
+`pnpm dist` builds it automatically, but `pnpm install` and `pnpm start` don't,
+so rerun `pnpm build:native` after changing Rust code. Without the
+addon the app uses the JS metadata stripper and `sips`; images Rust can't
+handle also go to `sips`.
+
+Supply chain: `Cargo.lock` is committed and builds use `--locked`,
+`.cargo/config.toml` ignores crate versions younger than 3 days when resolving,
+and Dependabot applies the same cooldown.
+CI (`.github/workflows/rust.yml`) runs the tests and `cargo deny`.
 
 ## Project structure
 
@@ -42,7 +73,10 @@ src/
     hash.js           # content hashing for file identity
     metadata.js       # JPEG/PNG metadata stripping (EXIF/GPS/IPTC/ICC)
     thumbnails.js     # disk-cached thumbnails, worker pool, TIFF previews
-    thumbnail-worker.js # worker thread that shells out to `sips`
+    thumbnail-worker.js # worker thread: Rust addon, else `sips`
+    native.js         # loads the Rust addon if it's built
+    rotate.js, rotate-worker.js # lossless rotation saved to disk
+    exif-orientation.js # EXIF Orientation editing for rotation
   preload/
     index.js       # contextBridge surface exposed to the renderer
   renderer/
@@ -50,8 +84,8 @@ src/
     style.css       # design tokens + component styles
     app.js          # the whole Vue app (single file, global Vue build)
     fonts/, icon*.png
-docs/
-  thumbnail-generation-plan.md  # proposal for faster thumbnails (not implemented)
+native/            # Rust addon (see above)
+scripts/           # CI dependency checks
 ```
 
 ## What's real vs. stubbed
@@ -61,8 +95,8 @@ rename (literal, counter, capture-date, dimensions, original-name and folder tok
 picker, conflict resolution and drag-and-drop), JPEG/PNG metadata stripping
 (EXIF, GPS, IPTC, ICC; optional `_originals/` backup), opening in an external
 editor (Affinity Photo 2 if installed, else the OS default), trash, grouping
-(stacks), contact-sheet PDF export, and rotation (session-only: it isn't
-written to the file and isn't persisted).
+(stacks), contact-sheet PDF export, and rotation (previewed with `[ ]`, written
+losslessly to the file with ⌘S; unsaved rotations aren't persisted).
 
 Still stubbed or limited: EXIF thumbnail stripping on its own (only whole-APP1
 removal is supported), formats other than JPEG/PNG for metadata stripping,
