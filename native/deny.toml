@@ -1,0 +1,4 @@
+# Checked in CI with `cargo deny check advisories bans sources`.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
