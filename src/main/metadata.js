@@ -21,11 +21,8 @@ function stripJpeg(buf, opts) {
     if (buf[offset] !== 0xff) break;
     const marker = buf[offset + 1];
     // SOS (start of scan) — everything after this is entropy-coded image
-    // data with no more markers to parse; copy the remainder verbatim.
-    if (marker === 0xda) {
-      out.push(buf.subarray(offset));
-      break;
-    }
+    // data with no more markers to parse.
+    if (marker === 0xda) break;
     // Markers with no length/payload (standalone).
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
       out.push(buf.subarray(offset, offset + 2));
@@ -43,6 +40,9 @@ function stripJpeg(buf, opts) {
     if (!(dropExifApp1 || dropIptcApp13 || dropIccApp2)) out.push(buf.subarray(offset, segEnd));
     offset = segEnd;
   }
+  // Scan data, plus anything we couldn't parse. Never throw bytes away, since
+  // the result overwrites the original file.
+  out.push(buf.subarray(offset));
   return Buffer.concat(out);
 }
 
