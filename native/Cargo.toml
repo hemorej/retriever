@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "2", default-features = false, features = ["napi4"] }
+napi = { version = "3", default-features = false, features = ["napi4"] }
 napi-derive = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 fast_image_resize = "5"
