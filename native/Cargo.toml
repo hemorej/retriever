@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 napi = { version = "3", default-features = false, features = ["napi4"] }
-napi-derive = "2"
+napi-derive = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 fast_image_resize = "5"
 
