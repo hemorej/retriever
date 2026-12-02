@@ -1,0 +1,5 @@
+# Rust counterpart of pnpm's minimumReleaseAge: don't resolve to crate versions
+# published more recently than this. Needs Cargo 1.100+. Lives at the repo root
+# because Cargo looks for config from the working directory, not the manifest.
+[registry]
+global-min-publish-age = "3 days"
