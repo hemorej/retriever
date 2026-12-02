@@ -14,9 +14,22 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const native = require('./native');
 
 parentPort.on('message', ({ id, src, dest, maxDimension, quality, format = 'jpeg' }) => {
   const tmpDest = path.join(os.tmpdir(), `retriever-thumb-${process.pid}-${id}.${format === 'png' ? 'png' : 'jpg'}`);
+  // Rust handles the common formats; anything it rejects goes to sips.
+  if (native) {
+    try {
+      native.makeThumbnail(src, tmpDest, maxDimension, quality, format);
+      fs.renameSync(tmpDest, dest);
+      parentPort.postMessage({ id, ok: true });
+      return;
+    } catch (err) {
+      // Logged so a broken Rust path doesn't pass for a working one.
+      console.warn(`[native] falling back to sips for ${src}: ${err.message}`);
+    }
+  }
   try {
     const args = ['-s', 'format', format];
     if (format === 'jpeg') args.push('-s', 'formatOptions', quality || 'normal');

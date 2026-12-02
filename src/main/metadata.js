@@ -21,11 +21,8 @@ function stripJpeg(buf, opts) {
     if (buf[offset] !== 0xff) break;
     const marker = buf[offset + 1];
     // SOS (start of scan) — everything after this is entropy-coded image
-    // data with no more markers to parse; copy the remainder verbatim.
-    if (marker === 0xda) {
-      out.push(buf.subarray(offset));
-      break;
-    }
+    // data with no more markers to parse.
+    if (marker === 0xda) break;
     // Markers with no length/payload (standalone).
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
       out.push(buf.subarray(offset, offset + 2));
@@ -43,6 +40,9 @@ function stripJpeg(buf, opts) {
     if (!(dropExifApp1 || dropIptcApp13 || dropIccApp2)) out.push(buf.subarray(offset, segEnd));
     offset = segEnd;
   }
+  // Scan data, plus anything we couldn't parse. Never throw bytes away, since
+  // the result overwrites the original file.
+  out.push(buf.subarray(offset));
   return Buffer.concat(out);
 }
 
@@ -66,6 +66,8 @@ function stripPng(buf, opts) {
   return Buffer.concat(out);
 }
 
+const native = require('./native');
+
 const STRIPPERS = {
   '.jpg': stripJpeg, '.jpeg': stripJpeg,
   '.png': stripPng,
@@ -75,6 +77,7 @@ const STRIPPERS = {
 // ({ exif, gps, iptc, icc, ... }) removed, or null when the extension isn't
 // a supported format (the caller reports that file as skipped).
 function stripBuffer(buf, ext, opts) {
+  if (native) return native.stripBuffer(buf, ext, opts);
   const strip = STRIPPERS[ext.toLowerCase()];
   return strip ? strip(buf, opts) : null; // null = format not supported in this pass
 }

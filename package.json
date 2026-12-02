@@ -8,8 +8,9 @@
   "packageManager": "pnpm@11.9.0",
   "scripts": {
     "start": "electron .",
+    "build:native": "cargo build --release --locked --manifest-path native/Cargo.toml && cp native/target/release/libretriever_native.dylib src/main/retriever_native.node",
     "postinstall": "electron-rebuild -f -w better-sqlite3",
-    "dist": "electron-builder --mac --dir"
+    "dist": "pnpm build:native && electron-builder --mac --dir"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

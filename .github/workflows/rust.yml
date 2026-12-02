@@ -1,0 +1,55 @@
+name: Rust
+
+# No path filter, so this can be a required check. The weekly run surfaces new
+# advisories against crates already in Cargo.lock.
+on:
+  pull_request:
+  schedule:
+    - cron: "0 7 * * 1" # Monday 07:00 UTC
+  workflow_dispatch: {}
+
+jobs:
+  test:
+    # Standard macOS runner: free for public repositories. The -large and
+    # -xlarge variants are billed, so don't switch to those.
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Test
+        run: cargo test --locked --manifest-path native/Cargo.toml
+
+      - name: Build the addon
+        run: cargo build --release --locked --manifest-path native/Cargo.toml
+
+  deny:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A checksum-pinned release binary, because this repo's Actions allowlist
+      # doesn't include third-party actions. Dependabot won't bump it: update
+      # the version and checksum together.
+      - name: Install cargo-deny
+        env:
+          VERSION: "0.22.2"
+          SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+        run: |
+          name="cargo-deny-${VERSION}-x86_64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl -sSfL --proto '=https' -o "$name.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${VERSION}/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum --check
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Check advisories, bans and sources
+        run: cargo deny --manifest-path native/Cargo.toml check advisories bans sources
