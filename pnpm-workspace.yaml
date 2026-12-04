@@ -16,6 +16,11 @@ minimumReleaseAge: 4320
 # patches you've manually verified): add the package name here.
 # minimumReleaseAgeExclude:
 #   - some-package
+# undici 6.29.2 and 7.30.4: security releases, published 2026-12-04 with npm
+# provenance. Safe to remove after 2026-12-07 12:43 UTC.
+minimumReleaseAgeExclude:
+  - undici@6.29.2
+  - undici@7.30.4
 
 overrides:
   minimatch@9: '^11.0.1'
