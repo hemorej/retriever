@@ -21,6 +21,9 @@ minimumReleaseAge: 4320
 minimumReleaseAgeExclude:
   - undici@6.29.2
   - undici@7.30.4
+  # js-yaml 4.3.3: security fix (GHSA-2xrw-5p2q-h55j), published 2026-12-06.
+  # Safe to remove after 2026-12-09 17:39 UTC.
+  - js-yaml@4.3.3
 
 overrides:
   minimatch@9: '^11.0.1'
