@@ -48,9 +48,8 @@ function uniqueDestPath(destDir, filePath) {
   return candidate;
 }
 
-// Slightly transparent variant of the mark (src/renderer/icon.png, used
-// fully opaque by AppMark's CSS mask in the renderer) for the window/dock
-// icon.
+// The full-colour icon for the window/dock. The renderer's AppMark uses
+// src/renderer/icon.png, a transparent silhouette of it, as a CSS mask.
 const dockIconPath = path.join(__dirname, '../renderer/icon-dock.png');
 
 function createWindow() {
