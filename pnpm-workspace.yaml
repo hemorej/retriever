@@ -20,12 +20,6 @@ minimumReleaseAgeExclude:
   # form-data 4.0.7: security fix (CVE-2026-12143), published 2026-12-08.
   # Safe to remove after 2026-12-11 05:23 UTC.
   - form-data@4.0.7
-  # fflate 0.8.4: security fix (CVE-2026-142183), published 2026-12-07.
-  # Safe to remove after 2026-12-10 05:46 UTC.
-  - fflate@0.8.4
-  # js-yaml 4.3.3: security fix (GHSA-2xrw-5p2q-h55j), published 2026-12-06.
-  # Safe to remove after 2026-12-09 17:39 UTC.
-  - js-yaml@4.3.3
   # node-gyp 13.2.0: moves to tar 8, published 2026-12-09.
   # Safe to remove after 2026-12-12 06:56 UTC.
   - node-gyp@13.2.0
