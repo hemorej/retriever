@@ -1288,7 +1288,7 @@
         const removed = state.selection.filter((p) => g.memberPaths.includes(p));
         if (!removed.length) return;
         const remaining = g.memberPaths.filter((p) => !removed.includes(p));
-        if (!remaining.length) { ungroup(gid); return; }
+        if (remaining.length < 2) { ungroup(gid); return; }
         g.memberPaths = remaining;
         if (!remaining.includes(g.keyPath)) g.keyPath = remaining[0];
         window.retriever.removeFromGroup(gid, removed).catch((e) => toast(e.message, 'error'));
@@ -2515,8 +2515,8 @@
                    <div class="group-band">
                     <div class="tile-grid" :style="{ '--row-h': 'auto', '--cols': Math.min(entry.members.length, 6) }">
                       <div v-for="p in entry.members" :key="p" class="tile"
-                           :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)">
-                        <div class="tile-thumb"><img :src="gridThumbSrc(p)" /></div>
+                           :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
+                        <div class="tile-thumb"><img :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" /></div>
                         <div class="tile-name">
                           <span v-if="state.files.get(p).tags[0]" class="swatch" :style="{ background: tagMeta(state.files.get(p).tags[0]).var }"></span>
                           <span class="fname">{{ state.files.get(p).name }}</span>
