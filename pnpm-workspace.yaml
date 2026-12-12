@@ -16,16 +16,6 @@ minimumReleaseAge: 4320
 # patches you've manually verified): add the package name here.
 # minimumReleaseAgeExclude:
 #   - some-package
-minimumReleaseAgeExclude:
-  # tar 8.1.6: security fix (GHSA-2h56-6pjq-xv8m), published 2026-12-09.
-  # Safe to remove after 2026-12-12 15:47 UTC.
-  - tar@8.1.6
-  # form-data 4.0.7: security fix (CVE-2026-12143), published 2026-12-08.
-  # Safe to remove after 2026-12-11 05:23 UTC.
-  - form-data@4.0.7
-  # node-gyp 13.2.0: moves to tar 8, published 2026-12-09.
-  # Safe to remove after 2026-12-12 06:56 UTC.
-  - node-gyp@13.2.0
 
 overrides:
   # @electron/rebuild still asks for ^12; 13.2.0 is the first on tar 8.
