@@ -5,6 +5,7 @@
   // Fixed column count for the main grid — the thumbnail-size slider changes
   // row height, not column count, matching the design's fixed 6-up layout.
   const GRID_COLS = 6;
+  const EDITOR_CONFIRM_ABOVE = 15;
   const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff']);
   function isImagePath(p) {
     const i = p.lastIndexOf('.');
@@ -254,7 +255,7 @@
   };
 
   const ConfirmDialog = {
-    props: { title: String, message: String, confirmLabel: { type: String, default: 'Confirm' } },
+    props: { title: String, message: String, confirmLabel: { type: String, default: 'Confirm' }, confirmClass: { type: String, default: 'danger' } },
     emits: ['close', 'confirm'],
     template: `
       <div class="overlay" @mousedown.self="$emit('close')">
@@ -269,7 +270,7 @@
           <div class="dialog-footer">
             <div class="actions">
               <div class="btn ghost" @click="$emit('close')">Cancel</div>
-              <div class="btn danger" @click="$emit('confirm')">{{ confirmLabel }}</div>
+              <div class="btn" :class="confirmClass" @click="$emit('confirm')">{{ confirmLabel }}</div>
             </div>
           </div>
         </div>
@@ -584,7 +585,7 @@
     components: { AppMark, Toast, ContextMenu, FolderContextMenu, RenameDialog, ConfirmDialog, ConflictDialog, TagMenu, FilterPanel, MassRenameDialog, CleanupDialog, ShortcutsSheet },
     setup() {
       const state = reactive({
-        tabs: [{ id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', expandedFolders: null, sheet: defaultSheet() }],
+        tabs: [{ id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', expandedFolders: null, expandedGroups: null, sheet: defaultSheet() }],
         activeTabId: null,
         files: reactive(new Map()),
         groups: [],
@@ -618,6 +619,7 @@
         fileRenameDialog: reactive({ open: false, path: null }),
         folderDeleteDialog: reactive({ open: false, path: null }),
         fileDeleteDialog: reactive({ open: false, paths: [] }),
+        openEditorDialog: reactive({ open: false, paths: [] }),
         tagMenu: reactive({ open: false, x: 0, y: 0 }),
         renameDialogOpen: false,
         cleanupDialogOpen: false,
@@ -713,6 +715,7 @@
       function snapshotCurrentTab(tab = activeTab.value) {
         if (!tab || !tab.rootDir) return;
         tab.expandedFolders = Array.from(state.expandedFolders);
+        tab.expandedGroups = Array.from(state.expandedGroups);
         if (state.files.size === 0) return;
         tabSnapshots.set(tab.rootDir, Array.from(state.files.values(), (f) => ({ path: f.path, size: f.size, mtimeMs: f.mtimeMs })));
       }
@@ -804,6 +807,12 @@
           if (evt.tags && evt.tags.length && !(meta.tags && meta.tags.length)) meta.tags = [...evt.tags];
           if (evt.tags && evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
           state.files.set(evt.filePath, meta);
+          // Group members are listed by path, so follow the file or it drops out of its group.
+          for (const g of state.groups) {
+            const m = g.memberPaths.indexOf(evt.from);
+            if (m !== -1) g.memberPaths[m] = evt.filePath;
+            if (g.keyPath === evt.from) g.keyPath = evt.filePath;
+          }
           const i = state.selection.indexOf(evt.from);
           if (i !== -1) state.selection[i] = evt.filePath;
           counts.moved += 1;
@@ -852,6 +861,7 @@
         const tab = activeTab.value;
         tab.rootDir = rootDir;
         tab.expandedFolders = null;
+        tab.expandedGroups = null;
         tab.watching = true;
         tab.label = basename(rootDir) || rootDir;
         tab.sheet = defaultSheet();
@@ -1268,10 +1278,21 @@
       function ungroup(gid) {
         const i = state.groups.findIndex((g) => g.id === gid);
         if (i !== -1) { state.expandedGroups.delete(gid); state.groups.splice(i, 1); }
+        // sqlite can reuse a deleted group's id, so no tab may keep it expanded.
+        for (const t of state.tabs) if (t.expandedGroups) t.expandedGroups = t.expandedGroups.filter((id) => id !== gid);
         window.retriever.deleteGroup(gid).catch((e) => toast(e.message, 'error'));
       }
       function toggleExpand(gid) {
         state.expandedGroups.has(gid) ? state.expandedGroups.delete(gid) : state.expandedGroups.add(gid);
+        saveSession();
+      }
+      // Applies to the groups shown in the grid; ones already in that state stay put.
+      function setAllGroupsExpanded(expanded) {
+        for (const e of gridEntries.value) {
+          if (e.type !== 'group') continue;
+          if (expanded) state.expandedGroups.add(e.group.id); else state.expandedGroups.delete(e.group.id);
+        }
+        saveSession();
       }
       function addSelectionToGroup(gid) {
         const g = groupById.value.get(gid);
@@ -1309,9 +1330,24 @@
           try { await window.retriever.duplicateFile(p); } catch (e) { toast(e.message, 'error'); }
         }
       }
-      async function openInExternalEditor(p) {
-        if (!p) return;
-        try { await window.retriever.openInExternalEditor(p); } catch (e) { toast(e.message, 'error'); }
+      async function openInExternalEditor(paths) {
+        try { await window.retriever.openInExternalEditor(paths); } catch (e) { toast(e.message, 'error'); }
+      }
+      // A selected collapsed group stands in for all its members; an expanded
+      // one only contributes the members actually selected.
+      function openSelectionInEditor() {
+        const paths = [...new Set(state.selection.flatMap((p) => {
+          const g = state.groups.find((g) => g.keyPath === p);
+          return g && !state.expandedGroups.has(g.id) ? g.memberPaths.filter((q) => state.files.has(q)) : [p];
+        }))];
+        if (!paths.length) return;
+        if (paths.length <= EDITOR_CONFIRM_ABOVE) { openInExternalEditor(paths); return; }
+        state.openEditorDialog.paths = paths;
+        state.openEditorDialog.open = true;
+      }
+      function commitOpenInEditor() {
+        state.openEditorDialog.open = false;
+        openInExternalEditor([...state.openEditorDialog.paths]); // plain array for IPC
       }
       async function stripMetadataForSelection(options) {
         const paths = [...state.selection]; // plain array — see moveOrCopySelection for why
@@ -1412,6 +1448,9 @@
       function startInlineRename(p) {
         // The viewer has no tile to edit in place, so use a dialog there.
         if (state.viewMode === 'viewer') { state.fileRenameDialog.path = p; state.fileRenameDialog.open = true; return; }
+        // A collapsed group has no filename to edit, so open it first.
+        const gid = groupMembership.value.get(p);
+        if (gid && !state.expandedGroups.has(gid)) toggleExpand(gid);
         state.inlineRenamePath = p;
         state.inlineRenameValue = stripExt(p);
       }
@@ -1472,7 +1511,7 @@
         const p = state.contextMenu.targetPath;
         state.contextMenu.open = false;
         switch (action) {
-          case 'open-editor': openInExternalEditor(p); break;
+          case 'open-editor': openSelectionInEditor(); break;
           case 'rename': startInlineRename(p); break;
           case 'duplicate': duplicateFiles(state.selection.length ? state.selection : [p]); break;
           case 'move': moveOrCopySelection('move'); break;
@@ -1729,6 +1768,7 @@
         state.files.clear();
         state.groups = [];
         state.expandedGroups.clear();
+        for (const id of (tab.expandedGroups || [])) state.expandedGroups.add(id);
         state.selection = [];
         state.expandedFolders.clear();
         for (const p of (tab.expandedFolders || [])) state.expandedFolders.add(p);
@@ -1776,6 +1816,7 @@
         const tab = activeTab.value;
         if (!tab || !tab.rootDir) return;
         tab.folderFilter = state.folderFilter;
+        snapshotCurrentTab(tab); // activateTab restores expansion from the tab
         tabSnapshots.delete(tab.rootDir);
         toast('Rescanning folder…', 'notice');
         await activateTab(tab);
@@ -1790,7 +1831,8 @@
         saveSession();
       }
       function addTab() {
-        const t = { id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', folderFilter: null, expandedFolders: null, sheet: defaultSheet() };
+        snapshotCurrentTab();
+        const t = { id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', folderFilter: null, expandedFolders: null, expandedGroups: null, sheet: defaultSheet() };
         state.tabs.push(t);
         state.activeTabId = t.id;
         saveSession();
@@ -1824,7 +1866,7 @@
           // snapshotCurrentTab, reads back out of state.tabs (a reactive
           // Proxy) as a reactive-wrapped array — same issue as state.selection
           // above. IPC's structured clone throws on that, so re-flatten here.
-          tabs: state.tabs.map((t) => ({ rootDir: t.rootDir, label: t.label, folderFilter: t.folderFilter, expandedFolders: t.expandedFolders ? [...t.expandedFolders] : null })),
+          tabs: state.tabs.map((t) => ({ rootDir: t.rootDir, label: t.label, folderFilter: t.folderFilter, expandedFolders: t.expandedFolders ? [...t.expandedFolders] : null, expandedGroups: t.expandedGroups ? [...t.expandedGroups] : null })),
           activeIndex: Math.max(0, state.tabs.findIndex((t) => t.id === state.activeTabId)),
           snapshot: activeRoot ? (tabSnapshots.get(activeRoot) || []).slice(0, SNAPSHOT_PERSIST_CAP) : [],
           // Map doesn't survive JSON.stringify in main, and its values read
@@ -1850,6 +1892,7 @@
           id: uid('tab'), rootDir: t.rootDir || null, watching: false,
           label: t.label || 'Untitled', folderFilter: t.folderFilter || t.rootDir || null,
           expandedFolders: Array.isArray(t.expandedFolders) ? t.expandedFolders : null,
+          expandedGroups: Array.isArray(t.expandedGroups) ? t.expandedGroups : null,
           sheet: defaultSheet(),
         }));
         const active = state.tabs[session.activeIndex] || state.tabs[0];
@@ -2043,6 +2086,7 @@
           else if (state.fileRenameDialog.open) state.fileRenameDialog.open = false;
           else if (state.folderDeleteDialog.open) state.folderDeleteDialog.open = false;
           else if (state.fileDeleteDialog.open) state.fileDeleteDialog.open = false;
+          else if (state.openEditorDialog.open) state.openEditorDialog.open = false;
           else if (state.tagMenu.open) state.tagMenu.open = false;
           else if (state.renameDialogOpen) state.renameDialogOpen = false;
           else if (state.cleanupDialogOpen) state.cleanupDialogOpen = false;
@@ -2055,7 +2099,7 @@
         }
         if ((e.key === 'Enter' || e.key === ' ') && activePath.value && state.viewMode === 'grid') { e.preventDefault(); openViewer(activePath.value); return; }
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); openCompareView(); return; }
-        if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o' && activePath.value) { e.preventDefault(); openInExternalEditor(activePath.value); return; }
+        if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o' && activePath.value) { e.preventDefault(); openSelectionInEditor(); return; }
 
         const order = navOrder.value;
         if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
@@ -2137,11 +2181,13 @@
           case 'save-rotation': saveRotationsToDisk(); break;
           case 'rescan': refreshFolder(); break;
           case 'group': groupSelection(); break;
+          case 'expand-all-groups': setAllGroupsExpanded(true); break;
+          case 'collapse-all-groups': setAllGroupsExpanded(false); break;
           case 'compare': openCompareView(); break;
           case 'tag:clear': clearTagsForSelection(); break;
           case 'rename': if (activePath.value) startInlineRename(activePath.value); break;
           case 'clean-metadata': if (state.selection.length) state.cleanupDialogOpen = true; break;
-          case 'open-editor': if (activePath.value) openInExternalEditor(activePath.value); break;
+          case 'open-editor': openSelectionInEditor(); break;
           default:
             if (id.startsWith('tag:')) toggleTagOnSelection(id.slice(4));
         }
@@ -2157,6 +2203,7 @@
             selection: state.selection.length,
             comparable: comparableSelectionCount.value,
             compare: compareMode.value,
+            groups: gridEntries.value.filter((e) => e.type === 'group').length,
           }),
           (menuState) => window.retriever.setMenuState(menuState),
           { immediate: true, deep: true },
@@ -2282,7 +2329,7 @@
         onTileDragStart, transferFilesTo, answerConflict, rotateSelection, saveRotationsToDisk, groupSelection, ungroup, toggleExpand, addSelectionToGroup, removeSelectionFromGroup, groupSelectionAction,
         duplicateFiles, startInlineRename, commitInlineRename, cancelInlineRename, commitMassRename, revealInFinder,
         openPrivacySettings, openContainingFolder,
-        moveOrCopySelection, stripMetadataForSelection, openInExternalEditor,
+        moveOrCopySelection, stripMetadataForSelection, openSelectionInEditor, commitOpenInEditor,
         openFileContextMenu, handleContextAction, confirmFileDelete, commitFileDelete,
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
         openViewer, backToGrid, stepViewer, ensureFileInfo,
@@ -2517,7 +2564,10 @@
                       <div v-for="p in entry.members" :key="p" class="tile"
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
                         <div class="tile-thumb"><img :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" /></div>
-                        <div class="tile-name">
+                        <div v-if="state.inlineRenamePath === p" class="tile-rename" @click.stop @dblclick.stop>
+                          <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
+                        </div>
+                        <div v-else class="tile-name">
                           <span v-if="state.files.get(p).tags[0]" class="swatch" :style="{ background: tagMeta(state.files.get(p).tags[0]).var }"></span>
                           <span class="fname">{{ state.files.get(p).name }}</span>
                         </div>
@@ -2610,7 +2660,7 @@
             <div class="chip"><span @click="rotateSelection(-90)">↺</span> Rotate <span @click="rotateSelection(90)">↻</span></div>
             <div class="chip" title="Write pending rotation into the file(s)" @click="saveRotationsToDisk">Save rotation</div>
             <div class="chip" @click.stop="state.tagMenu.open = true; state.tagMenu.x = 300; state.tagMenu.y = 60">Tag ▾</div>
-            <div class="chip" @click="openInExternalEditor(activePath)">Open in Editor</div>
+            <div class="chip" @click="openSelectionInEditor">Open in Editor</div>
           </template>
           <div class="spacer"></div>
           <template v-if="!compareMode">
@@ -2887,6 +2937,10 @@
                       :message="state.fileDeleteDialog.paths.length === 1 ? 'Move “' + basename(state.fileDeleteDialog.paths[0]) + '” to the Trash?' : 'Move ' + state.fileDeleteDialog.paths.length + ' files to the Trash?'"
                       confirm-label="Move to Trash"
                       @close="state.fileDeleteDialog.open = false" @confirm="commitFileDelete"></confirm-dialog>
+
+      <confirm-dialog v-if="state.openEditorDialog.open" title="Open in Editor"
+                      :message="'Open ' + state.openEditorDialog.paths.length + ' files in the editor?'" confirm-label="Open" confirm-class="accent"
+                      @close="state.openEditorDialog.open = false" @confirm="commitOpenInEditor"></confirm-dialog>
 
       <confirm-dialog v-if="state.folderDeleteDialog.open" title="Delete folder"
                       :message="'Move “' + basename(state.folderDeleteDialog.path) + '” and everything inside it to the Trash?'"
