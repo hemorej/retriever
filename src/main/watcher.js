@@ -226,7 +226,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
 
     recentAdds.delete(filePath);
     // Delayed so that an editor's delete-and-rewrite save keeps its note.
-    setTimeout(() => { if (!fs.existsSync(filePath)) notes.forgetPath(database, filePath); }, 5000);
+    setTimeout(() => notes.forgetIfDeleted(database, rootDir, filePath), 5000);
     const row = db.getByPath(database, filePath);
     if (row) {
       lastKnownPath.set(row.id, filePath);

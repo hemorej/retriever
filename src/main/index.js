@@ -344,6 +344,7 @@ app.whenReady().then(() => {
       n += 1;
       candidate = path.join(dir, `${base}-${n}${ext}`);
     }
+    notes.forgetPath(database, candidate); // a deleted file's leftover record
     await fs.promises.copyFile(filePath, candidate);
     return candidate;
   });
@@ -405,6 +406,7 @@ app.whenReady().then(() => {
         }
         const dest = replacing ? target : uniqueDestPath(destDir, filePath);
         if (mode === 'copy') {
+          notes.forgetPath(database, dest); // a deleted file's leftover record
           await fs.promises.copyFile(filePath, dest);
         } else {
           try {

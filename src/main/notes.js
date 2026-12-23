@@ -67,10 +67,11 @@ async function setNote(db, filePath, body) {
 }
 
 // Drops the location record for a path, or for everything inside a folder, so
-// that an unrelated file landing there later doesn't inherit the note.
+// that an unrelated file landing there later doesn't inherit the note. Prefix
+// lengths are SQLite's own: JS counts an emoji as two characters.
 function forgetPath(db, target) {
-  const prefix = target + '/';
-  sql(db, 'DELETE FROM note_paths WHERE path = ? OR substr(path, 1, ?) = ?').run(target, prefix.length, prefix);
+  sql(db, 'DELETE FROM note_paths WHERE path = @target OR substr(path, 1, length(@prefix)) = @prefix')
+    .run({ target, prefix: target + '/' });
 }
 
 // Carries the location records along when the app renames or moves a file.
@@ -79,11 +80,17 @@ function movePath(db, from, to) {
   sql(db, 'UPDATE note_paths SET path = ? WHERE path = ?').run(to, from);
 }
 
+// Forgets a file that is gone. If the watched root is gone too, its drive was
+// merely disconnected and the records are kept.
+function forgetIfDeleted(db, rootDir, filePath) {
+  if (!fs.existsSync(filePath) && fs.existsSync(rootDir)) forgetPath(db, filePath);
+}
+
 // Forgets records under rootDir whose file disappeared while unwatched.
 function pruneMissing(db, rootDir) {
   const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
-  const rows = sql(db, 'SELECT path FROM note_paths WHERE substr(path, 1, ?) = ?').all(prefix.length, prefix);
-  for (const { path } of rows) if (!fs.existsSync(path)) forgetPath(db, path);
+  const rows = sql(db, 'SELECT path FROM note_paths WHERE substr(path, 1, length(@prefix)) = @prefix').all({ prefix });
+  for (const { path } of rows) forgetIfDeleted(db, rootDir, path);
 }
 
-module.exports = { resolveNote, setNote, forgetPath, movePath, pruneMissing };
+module.exports = { resolveNote, setNote, forgetPath, forgetIfDeleted, movePath, pruneMissing };

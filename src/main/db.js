@@ -100,10 +100,11 @@ function getLostBySize(db, size) {
 }
 
 // Present tracked rows whose path starts with prefix (a root dir + '/').
+// The length is SQLite's own: JS counts an emoji as two characters.
 function getTrackedUnder(db, prefix) {
   return db
-    .prepare("SELECT id, path FROM files WHERE path IS NOT NULL AND substr(path, 1, ?) = ?")
-    .all(prefix.length, prefix);
+    .prepare("SELECT id, path FROM files WHERE path IS NOT NULL AND substr(path, 1, length(@prefix)) = @prefix")
+    .all({ prefix });
 }
 
 // Every tracked file whose path is currently NULL (missing from disk).
