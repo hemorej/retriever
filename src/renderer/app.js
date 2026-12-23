@@ -541,8 +541,8 @@
           ]},
           { label: 'Select & group', rows: [
             ['⌘A', 'select all'], ['⇧click', 'extend'], ['⌘click', 'add / remove'],
-            ['⌘G', 'group selection'], ['⌘⇧G', 'ungroup'], ['→', 'expand group'],
-            ['←', 'collapse group'], ['⌘⌥G', 'add to group'],
+            ['⌘G', 'group selection'], ['⌘⇧G', 'ungroup'], ['⌘→', 'expand group'],
+            ['⌘←', 'collapse group'], ['⌘⌥G', 'add to group'],
           ]},
           { label: 'Tag & sort', rows: [
             ['1', 'select'], ['2', 'reject'], ['3', 'maybe'], ['4', 'published'], ['0', 'clear tags'],
@@ -873,6 +873,20 @@
       async function chooseFolder() {
         const dir = await window.retriever.chooseFolder();
         if (dir) await beginWatch(dir);
+      }
+      // Steps up one level. Inside the watched root that only moves the folder
+      // filter; above it, the parent becomes the new watched root.
+      async function openParentFolder() {
+        const current = state.folderFilter;
+        const parent = current && dirname(current);
+        if (!parent || state.viewMode !== 'grid') return;
+        if (current !== activeTab.value.rootDir) {
+          state.selection = [];
+          selectFolder(parent);
+          return;
+        }
+        await window.retriever.watchFolder(parent);
+        await beginWatch(parent);
       }
       async function useDefaultFolder() {
         const dir = (state.homeDir || await window.retriever.getHomeDir()) + '/Pictures';
@@ -2105,6 +2119,22 @@
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); openCompareView(); return; }
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o' && activePath.value) { e.preventDefault(); openSelectionInEditor(); return; }
 
+        if (e.metaKey && e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); openParentFolder(); return; }
+
+        // ⌘→ / ⌘← expand or collapse the active file's group; must precede
+        // the plain-arrow handling below, which ignores modifiers.
+        if (e.metaKey && !e.altKey && !e.shiftKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft') && state.viewMode === 'grid') {
+          e.preventDefault();
+          const gid = activeGroupId.value;
+          const expand = e.key === 'ArrowRight';
+          if (!gid || state.expandedGroups.has(gid) === expand) return;
+          toggleExpand(gid);
+          // A collapsed group is represented by its key file.
+          if (!expand) selectSingle(groupById.value.get(gid).keyPath);
+          nextTick(() => ensureRowVisible(activePath.value));
+          return;
+        }
+
         const order = navOrder.value;
         if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
           e.preventDefault();
@@ -2139,7 +2169,6 @@
         if (e.metaKey && e.key.toLowerCase() === 'r' && e.shiftKey) { e.preventDefault(); if (state.selection.length) state.renameDialogOpen = true; return; }
         if (e.metaKey && e.key.toLowerCase() === 'r') { e.preventDefault(); if (activePath.value) startInlineRename(activePath.value); return; }
         if (e.metaKey && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateFiles(state.selection); return; }
-        if (e.metaKey && e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); toast('Parent folder navigation isn’t available — choose a folder to change roots.', 'notice'); return; }
         if (e.metaKey && e.altKey && e.key.toLowerCase() === 'm') { e.preventDefault(); moveOrCopySelection('move'); return; }
         if (e.metaKey && e.altKey && e.key.toLowerCase() === 'c') { e.preventDefault(); moveOrCopySelection('copy'); return; }
         if (e.metaKey && e.key === 'Backspace') { e.preventDefault(); if (state.selection.length) state.cleanupDialogOpen = true; return; }
