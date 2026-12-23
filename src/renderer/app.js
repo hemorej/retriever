@@ -954,7 +954,11 @@
             // renders as a gold box spanning as many columns as it has members.
             const expanded = state.expandedGroups.has(gid);
             const members = expanded ? g.memberPaths.filter((p) => state.files.get(p)) : null;
-            entries.push({ type: 'group', group: g, cover: state.files.get(g.keyPath) || f, expanded, members });
+            // A collapsed group's cover is a mosaic of up to four members, key file first.
+            const cover = state.files.get(g.keyPath) || f;
+            const coverPaths = expanded ? null
+              : [cover.path, ...g.memberPaths.filter((p) => p !== cover.path && state.files.has(p))].slice(0, 4);
+            entries.push({ type: 'group', group: g, coverPaths, expanded, members });
           } else {
             entries.push({ type: 'file', file: f });
           }
@@ -2581,7 +2585,11 @@
                       <div class="stack-card">
                         <div class="layer layer1"></div>
                         <div class="layer layer2"></div>
-                        <img v-if="entry.cover" class="front" :src="gridThumbSrc(entry.cover.path)" />
+                        <div class="front mosaic" :class="'n' + entry.coverPaths.length">
+                          <div v-for="p in entry.coverPaths" :key="p" class="cell" :class="{ sideways: (state.rotations[p] || 0) % 180 !== 0 }">
+                            <img draggable="false" loading="lazy" :src="gridThumbSrc(p)" :style="{ '--rot': (state.rotations[p] || 0) + 'deg' }" />
+                          </div>
+                        </div>
                         <div class="stack-pill" @click.stop="toggleExpand(entry.group.id)">▸ {{ entry.group.memberPaths.length }}</div>
                       </div>
                     </div>
