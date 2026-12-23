@@ -2951,7 +2951,7 @@
           <tag-menu v-if="state.tagMenu.open" :x="state.tagMenu.x" :y="state.tagMenu.y" @pick="pickFromTagMenu" @click.stop></tag-menu>
         </div>
 
-        <div class="info-strip" style="height:112px" v-if="compareMode">
+        <div class="info-strip viewer" v-if="compareMode">
           <div style="display:flex;flex-direction:column;gap:6px;min-width:250px">
             <div class="info-name">Comparing {{ state.comparePaths.length }} images</div>
             <div class="info-path">Click a tile to view it full-size · esc to exit compare</div>
