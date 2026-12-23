@@ -805,6 +805,12 @@
           if (evt.tags && evt.tags.length && !(meta.tags && meta.tags.length)) meta.tags = [...evt.tags];
           if (evt.tags && evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
           state.files.set(evt.filePath, meta);
+          // Group members are listed by path, so follow the file or it drops out of its group.
+          for (const g of state.groups) {
+            const m = g.memberPaths.indexOf(evt.from);
+            if (m !== -1) g.memberPaths[m] = evt.filePath;
+            if (g.keyPath === evt.from) g.keyPath = evt.filePath;
+          }
           const i = state.selection.indexOf(evt.from);
           if (i !== -1) state.selection[i] = evt.filePath;
           counts.moved += 1;
@@ -1417,6 +1423,9 @@
       function startInlineRename(p) {
         // The viewer has no tile to edit in place, so use a dialog there.
         if (state.viewMode === 'viewer') { state.fileRenameDialog.path = p; state.fileRenameDialog.open = true; return; }
+        // A collapsed group has no filename to edit, so open it first.
+        const gid = groupMembership.value.get(p);
+        if (gid && !state.expandedGroups.has(gid)) toggleExpand(gid);
         state.inlineRenamePath = p;
         state.inlineRenameValue = stripExt(p);
       }
@@ -2526,7 +2535,10 @@
                       <div v-for="p in entry.members" :key="p" class="tile"
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
                         <div class="tile-thumb"><img :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" /></div>
-                        <div class="tile-name">
+                        <div v-if="state.inlineRenamePath === p" class="tile-rename" @click.stop @dblclick.stop>
+                          <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
+                        </div>
+                        <div v-else class="tile-name">
                           <span v-if="state.files.get(p).tags[0]" class="swatch" :style="{ background: tagMeta(state.files.get(p).tags[0]).var }"></span>
                           <span class="fname">{{ state.files.get(p).name }}</span>
                         </div>
