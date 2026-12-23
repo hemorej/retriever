@@ -1,6 +1,7 @@
 const fs = require('fs');
 const chokidar = require('chokidar');
 const db = require('./db');
+const notes = require('./notes');
 const { hashFile, statAsync } = require('./hash');
 
 const DOTFILE = /(^|[/\\])\../;
@@ -17,12 +18,14 @@ function isImage(filePath) {
  * Watches rootDir for image files and reconciles the on-disk state against
  * the hash-identity DB.
  *
- * Emits normalized events through `onEvent`:
+ * Emits normalized events through `onEvent` ('added' and 'moved' also carry the
+ * image's { noteId, note }, both null without one):
  *   { type: 'added',   filePath, size, mtimeMs, tracked: false }
  *   { type: 'changed', filePath, size, mtimeMs }
  *   { type: 'removed', filePath, tracked: false }   — untracked file deleted
  *   { type: 'lost',    filePath, fileId }           — tracked file deleted
  *   { type: 'moved',   filePath, from, fileId }     — new file matched a lost row
+ *   { type: 'note',    filePath, noteId, note }     — note after a content change
  *   { type: 'ready' }                               — initial scan finished
  *   { type: 'error',   message, code }
  *
@@ -102,6 +105,18 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   const origClose = watcher.close.bind(watcher);
   watcher.close = () => { closed = true; return origClose(); };
 
+  const noteTimers = new Map(); // filePath -> debounce timer for 'change'
+  const NONE = { noteId: null, note: null };
+  // A note lookup must never swallow the file it belongs to.
+  async function noteFor(filePath, size, mtimeMs) {
+    try {
+      return (await notes.resolveNote(database, filePath, size, mtimeMs, limitHash)) || NONE;
+    } catch (err) {
+      console.error('[watcher] note lookup failed for', filePath, err);
+      return NONE;
+    }
+  }
+
   watcher.on('add', (filePath, stats) => {
     const p = handleAdd(filePath, stats)
       .catch((err) => console.error('[watcher] handleAdd failed for', filePath, err))
@@ -117,7 +132,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     // 'added' is merely late.
     while (pending.size && !closed) await Promise.allSettled([...pending]);
     if (closed) return;
-    try { reconcileMissing(); } catch (err) { console.error('[watcher] reconcile failed', err); }
+    try { reconcileMissing(); notes.pruneMissing(database, rootDir); } catch (err) { console.error('[watcher] reconcile failed', err); }
     onEvent({ type: 'ready' });
   });
 
@@ -157,15 +172,17 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
         const from = lastKnownPath.get(candidate.id) ?? candidate.path;
         lastKnownPath.delete(candidate.id);
         db.reattachPath(database, hash, filePath, mtimeMs);
-        onEvent({ type: 'moved', filePath, from, fileId: candidate.id, tags: db.getTagsForFile(database, candidate.id) });
+        const note = await noteFor(filePath, size, mtimeMs);
+        onEvent({ type: 'moved', filePath, from, fileId: candidate.id, tags: db.getTagsForFile(database, candidate.id), ...note });
         return;
       }
     }
 
+    const note = await noteFor(filePath, size, mtimeMs);
     const now = Date.now();
     for (const [p, r] of recentAdds) if (now - r.at > RECENT_ADD_MS) recentAdds.delete(p);
     recentAdds.set(filePath, { size, mtimeMs, at: now });
-    onEvent({ type: 'added', filePath, size, mtimeMs, tracked: false });
+    onEvent({ type: 'added', filePath, size, mtimeMs, tracked: false, ...note });
   }
 
   // Unlink-after-add half of a rename: find a just-reported untracked file with
@@ -190,6 +207,15 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     try {
       const { size, mtimeMs } = stats ? { size: stats.size, mtimeMs: Math.round(stats.mtimeMs) } : await statAsync(filePath);
       onEvent({ type: 'changed', filePath, size, mtimeMs });
+      // Wait for the writes to settle before hashing the new content.
+      clearTimeout(noteTimers.get(filePath));
+      noteTimers.set(filePath, setTimeout(async () => {
+        noteTimers.delete(filePath);
+        try {
+          const now = await statAsync(filePath);
+          onEvent({ type: 'note', filePath, ...(await noteFor(filePath, now.size, now.mtimeMs)) });
+        } catch { /* gone again */ }
+      }, 500));
     } catch {
       // Gone again; the unlink event covers it.
     }
@@ -199,6 +225,8 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     if (!isImage(filePath)) return;
 
     recentAdds.delete(filePath);
+    // Delayed so that an editor's delete-and-rewrite save keeps its note.
+    setTimeout(() => { if (!fs.existsSync(filePath)) notes.forgetPath(database, filePath); }, 5000);
     const row = db.getByPath(database, filePath);
     if (row) {
       lastKnownPath.set(row.id, filePath);

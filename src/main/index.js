@@ -9,6 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
 const db = require('./db');
+const notes = require('./notes');
 const { createWatcher, ensureTracked } = require('./watcher');
 const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
@@ -283,6 +284,24 @@ app.whenReady().then(() => {
 
   ipcMain.handle('get-all-groups', () => db.getAllGroups(database));
 
+  // Saves (or, with a blank body, deletes) an image's note. `candidates` are
+  // other files of the same size, so that existing copies pick it up at once;
+  // the returned `paths` are those that turned out to share it.
+  ipcMain.handle('set-note', async (_event, { filePath, body, candidates }) => {
+    const result = await notes.setNote(database, filePath, body);
+    const paths = [filePath];
+    if (result.noteId) {
+      for (const p of candidates) {
+        try {
+          const { size, mtimeMs } = await statAsync(p);
+          const found = await notes.resolveNote(database, p, size, mtimeMs);
+          if (found && found.noteId === result.noteId) paths.push(p);
+        } catch { /* vanished or unreadable: the watcher will catch up */ }
+      }
+    }
+    return { ...result, paths };
+  });
+
   // Preload runs sandboxed and can't require('os')/require('path') itself,
   // so the renderer asks main for these instead of reading them locally.
   ipcMain.handle('get-home-dir', () => os.homedir());
@@ -338,6 +357,7 @@ app.whenReady().then(() => {
       throw new Error(`${newName} already exists in this folder`);
     }
     await fs.promises.rename(filePath, newPath);
+    notes.movePath(database, filePath, newPath);
     return newPath;
   });
 
@@ -346,6 +366,7 @@ app.whenReady().then(() => {
   // delete is.
   ipcMain.handle('trash-path', async (_event, targetPath) => {
     await shell.trashItem(targetPath);
+    notes.forgetPath(database, targetPath);
   });
 
   ipcMain.handle('choose-destination-folder', async () => {
@@ -378,7 +399,10 @@ app.whenReady().then(() => {
         if (action === 'skip' && fs.existsSync(target)) { result.skipped += 1; continue; }
         // Never trash a directory that merely shares the file's name.
         const replacing = action === 'replace' && fs.existsSync(target) && fs.statSync(target).isFile();
-        if (replacing) await shell.trashItem(target);
+        if (replacing) {
+          await shell.trashItem(target);
+          notes.forgetPath(database, target);
+        }
         const dest = replacing ? target : uniqueDestPath(destDir, filePath);
         if (mode === 'copy') {
           await fs.promises.copyFile(filePath, dest);
@@ -390,6 +414,7 @@ app.whenReady().then(() => {
             await fs.promises.copyFile(filePath, dest);
             await fs.promises.unlink(filePath);
           }
+          notes.movePath(database, filePath, dest);
         }
         result.done.push(dest);
         if (replacing) result.replaced += 1;
@@ -428,27 +453,30 @@ app.whenReady().then(() => {
         if (!fs.existsSync(backupPath)) await fs.promises.copyFile(filePath, backupPath);
       }
       await fs.promises.writeFile(filePath, stripped);
+      await rehash(filePath);
       results.push({ filePath, skipped: false });
     }
     return results;
   });
 
-  // Writes pending rotations to disk losslessly (see rotate-worker.js). Since
-  // identity is the content hash, a tracked file's row is re-hashed afterwards
-  // so its tags and group membership stay attached to the rotated bytes.
+  // Identity is the content hash, so after the app rewrites a file its tracked
+  // row and its note must follow the new bytes, or tags, groups and notes come
+  // loose.
+  async function rehash(filePath) {
+    try {
+      const { size, mtimeMs } = await statAsync(filePath);
+      const row = db.getByPath(database, filePath);
+      if (row) db.updateContent(database, row.id, await hashFile(filePath), size, mtimeMs);
+      await notes.resolveNote(database, filePath, size, mtimeMs);
+    } catch (err) {
+      console.error('[rehash] failed for', filePath, err);
+    }
+  }
+
+  // Writes pending rotations to disk losslessly (see rotate-worker.js).
   ipcMain.handle('rotate-files', async (_event, items) => {
     const results = await rotateFiles(items);
-    for (const r of results) {
-      if (!r.ok) continue;
-      const row = db.getByPath(database, r.filePath);
-      if (!row) continue;
-      try {
-        const { size, mtimeMs } = await statAsync(r.filePath);
-        db.updateContent(database, row.id, await hashFile(r.filePath), size, mtimeMs);
-      } catch (err) {
-        console.error('[rotate] re-hash failed for', r.filePath, err);
-      }
-    }
+    for (const r of results) if (r.ok) await rehash(r.filePath);
     return results;
   });
 

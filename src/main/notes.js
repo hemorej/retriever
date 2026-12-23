@@ -1,0 +1,89 @@
+// Per-image notes. A note belongs to image *content*, so every identical copy
+// shares it, and it remembers several content hashes so that it survives edits:
+//
+//   note_hashes  every content version the note applies to
+//   note_paths   where noted content was last seen; when the file at such a path
+//                changes, the new content is added to the same note
+//
+// Only files whose size or path already relates to a note are ever hashed.
+const fs = require('fs');
+const { hashFile, statAsync } = require('./hash');
+
+const statements = new WeakMap();
+function sql(db, text) {
+  let cache = statements.get(db);
+  if (!cache) statements.set(db, (cache = new Map()));
+  let stmt = cache.get(text);
+  if (!stmt) cache.set(text, (stmt = db.prepare(text)));
+  return stmt;
+}
+
+const noteById = (db, id) => sql(db, 'SELECT id AS noteId, body AS note FROM notes WHERE id = ?').get(id);
+const byHash = (db, hash) => sql(db, 'SELECT note_id FROM note_hashes WHERE hash = ?').get(hash);
+const byPath = (db, filePath) => sql(db, 'SELECT * FROM note_paths WHERE path = ?').get(filePath);
+
+function link(db, noteId, filePath, hash, size, mtimeMs) {
+  sql(db, 'INSERT OR REPLACE INTO note_hashes (hash, note_id, size) VALUES (?, ?, ?)').run(hash, noteId, size);
+  sql(db, 'INSERT OR REPLACE INTO note_paths (path, note_id, size, mtime_ms) VALUES (?, ?, ?, ?)')
+    .run(filePath, noteId, size, mtimeMs);
+}
+
+// The note ({ noteId, note }) that applies to the file on disk, or null.
+// Records what it learns: a new location of noted content, or new content at a
+// noted location. `limit` bounds concurrent hashing.
+async function resolveNote(db, filePath, size, mtimeMs, limit = (fn) => fn()) {
+  const known = byPath(db, filePath);
+  if (known && known.size === size && known.mtime_ms === mtimeMs) return noteById(db, known.note_id);
+  // An empty file is usually one caught mid-write; its hash must not be linked.
+  if (!size) return null;
+  if (!known && !sql(db, 'SELECT 1 FROM note_hashes WHERE size = ? LIMIT 1').get(size)) return null;
+
+  const hash = await limit(() => hashFile(filePath));
+  // Re-read after the await: the note may have been cleared while hashing.
+  const match = byHash(db, hash) || byPath(db, filePath);
+  if (!match) return null;
+  link(db, match.note_id, filePath, hash, size, mtimeMs);
+  return noteById(db, match.note_id);
+}
+
+// Creates, updates or (with a blank body) deletes the note of the image at
+// filePath. Resolves with { noteId, note }, both null once deleted.
+async function setNote(db, filePath, body) {
+  const { size, mtimeMs } = await statAsync(filePath);
+  const current = await resolveNote(db, filePath, size, mtimeMs);
+  const text = body.trim();
+  if (!text) {
+    if (current) sql(db, 'DELETE FROM notes WHERE id = ?').run(current.noteId);
+    return { noteId: null, note: null };
+  }
+  if (current) {
+    sql(db, 'UPDATE notes SET body = ?, updated_at = ? WHERE id = ?').run(text, Date.now(), current.noteId);
+    return { noteId: current.noteId, note: text };
+  }
+  const hash = await hashFile(filePath);
+  const noteId = Number(sql(db, 'INSERT INTO notes (body, updated_at) VALUES (?, ?)').run(text, Date.now()).lastInsertRowid);
+  link(db, noteId, filePath, hash, size, mtimeMs);
+  return { noteId, note: text };
+}
+
+// Drops the location record for a path, or for everything inside a folder, so
+// that an unrelated file landing there later doesn't inherit the note.
+function forgetPath(db, target) {
+  const prefix = target + '/';
+  sql(db, 'DELETE FROM note_paths WHERE path = ? OR substr(path, 1, ?) = ?').run(target, prefix.length, prefix);
+}
+
+// Carries the location records along when the app renames or moves a file.
+function movePath(db, from, to) {
+  forgetPath(db, to);
+  sql(db, 'UPDATE note_paths SET path = ? WHERE path = ?').run(to, from);
+}
+
+// Forgets records under rootDir whose file disappeared while unwatched.
+function pruneMissing(db, rootDir) {
+  const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
+  const rows = sql(db, 'SELECT path FROM note_paths WHERE substr(path, 1, ?) = ?').all(prefix.length, prefix);
+  for (const { path } of rows) if (!fs.existsSync(path)) forgetPath(db, path);
+}
+
+module.exports = { resolveNote, setNote, forgetPath, movePath, pruneMissing };

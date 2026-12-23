@@ -38,6 +38,27 @@ CREATE TABLE IF NOT EXISTS group_members (
   PRIMARY KEY (group_id, file_id)
 );
 
+-- Image notes (see notes.js). AUTOINCREMENT: the renderer caches by id.
+CREATE TABLE IF NOT EXISTS notes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  body       TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_hashes (
+  hash    TEXT PRIMARY KEY,
+  note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  size    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_paths (
+  path     TEXT PRIMARY KEY,
+  note_id  INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  size     INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_hashes_size ON note_hashes(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
 `;

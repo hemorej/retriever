@@ -52,9 +52,13 @@ isn't pure JS has to go through `src/preload/index.js` → IPC → main.
 - **`src/main/watcher.js`** — chokidar wrapped with the identity model
   (see below) and normalized into `{type, ...}` events forwarded to the
   renderer as a single `fs-event` IPC channel. Event types: `added`, `changed`,
-  `removed`, `lost`, `moved`, `ready`, `error`.
+  `removed`, `lost`, `moved`, `note`, `ready`, `error`.
 - **`src/main/db.js`** — better-sqlite3, schema inline in the file. Tables:
   `files` (hash-keyed), `tags`, `file_tags`, `groups`, `group_members`.
+- **`src/main/notes.js`** — per-image notes, keyed by content so copies share
+  them. Deliberately separate from `files`: a note keeps several hashes
+  (`note_hashes`) and remembers where noted content was seen (`note_paths`), so
+  an edit saved over the same path keeps its note.
 - **`src/main/hash.js`** — xxhash64 over full file contents; used only for
   identity, not security.
 - **`src/main/thumbnails.js`** + **`thumbnail-worker.js`** — disk-cached grid
