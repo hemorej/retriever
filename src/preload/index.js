@@ -30,7 +30,7 @@ contextBridge.exposeInMainWorld('retriever', {
   copyFiles: (filePaths, destDir, resolutions) => ipcRenderer.invoke('copy-files', { filePaths, destDir, resolutions }),
   stripMetadata: (filePaths, options) => ipcRenderer.invoke('strip-metadata', { filePaths, options }),
   rotateFiles: (items) => ipcRenderer.invoke('rotate-files', items),
-  openInExternalEditor: (filePath) => ipcRenderer.invoke('open-in-external-editor', filePath),
+  openInExternalEditor: (filePaths) => ipcRenderer.invoke('open-in-external-editor', filePaths),
   listSubfolders: (dir) => ipcRenderer.invoke('list-subfolders', dir),
   listOtherFiles: (dir) => ipcRenderer.invoke('list-other-files', dir),
   getImagePreview: (filePath) => ipcRenderer.invoke('get-image-preview', filePath),

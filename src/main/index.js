@@ -450,22 +450,26 @@ app.whenReady().then(() => {
     return results;
   });
 
-  // Opens the file in Affinity Photo if it's installed; otherwise falls
-  // back to the OS-default handler for the file type. There's no in-app
+  // Opens the files in Affinity Photo if it's installed; otherwise falls
+  // back to the OS-default handler for each file type. There's no in-app
   // preferences store yet to pin a different specific app.
-  ipcMain.handle('open-in-external-editor', async (_event, filePath) => {
+  ipcMain.handle('open-in-external-editor', async (_event, filePaths) => {
     if (fs.existsSync(EXTERNAL_EDITOR_APP)) {
       try {
         await new Promise((resolve, reject) => {
-          execFile('open', ['-a', EXTERNAL_EDITOR_APP, filePath], (err) => (err ? reject(err) : resolve()));
+          execFile('open', ['-a', EXTERNAL_EDITOR_APP, ...filePaths], (err) => (err ? reject(err) : resolve()));
         });
         return;
       } catch {
         // Fall through to the OS default handler below.
       }
     }
-    const err = await shell.openPath(filePath);
-    if (err) throw new Error(err);
+    const errors = [];
+    for (const filePath of filePaths) {
+      const err = await shell.openPath(filePath);
+      if (err) errors.push(err);
+    }
+    if (errors.length) throw new Error(errors[0]);
   });
 
   // Backs the "folder has no photos" empty state's note about files
