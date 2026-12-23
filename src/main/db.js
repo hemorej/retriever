@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS note_paths (
   mtime_ms INTEGER NOT NULL
 );
 
+-- Hashes of files that merely share a noted image's size, so that each scan
+-- doesn't have to read them again.
+CREATE TABLE IF NOT EXISTS note_checks (
+  path     TEXT PRIMARY KEY,
+  hash     TEXT NOT NULL,
+  size     INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_note_hashes_size ON note_hashes(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);

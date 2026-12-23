@@ -58,7 +58,9 @@ isn't pure JS has to go through `src/preload/index.js` → IPC → main.
 - **`src/main/notes.js`** — per-image notes, keyed by content so copies share
   them. Deliberately separate from `files`: a note keeps several hashes
   (`note_hashes`) and remembers where noted content was seen (`note_paths`), so
-  an edit saved over the same path keeps its note.
+  an edit saved over the same path keeps its note. Untagged files that share a
+  noted image's size are hashed in the background and the misses remembered in
+  `note_checks`; the note then arrives as a separate `note` event.
 - **`src/main/hash.js`** — xxhash64 over full file contents; used only for
   identity, not security.
 - **`src/main/thumbnails.js`** + **`thumbnail-worker.js`** — disk-cached grid

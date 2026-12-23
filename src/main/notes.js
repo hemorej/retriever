@@ -4,6 +4,7 @@
 //   note_hashes  every content version the note applies to
 //   note_paths   where noted content was last seen; when the file at such a path
 //                changes, the new content is added to the same note
+//   note_checks  hashes of same-size files that turned out not to match
 //
 // Only files whose size or path already relates to a note are ever hashed.
 const fs = require('fs');
@@ -26,19 +27,39 @@ function link(db, noteId, filePath, hash, size, mtimeMs) {
   sql(db, 'INSERT OR REPLACE INTO note_hashes (hash, note_id, size) VALUES (?, ?, ?)').run(hash, noteId, size);
   sql(db, 'INSERT OR REPLACE INTO note_paths (path, note_id, size, mtime_ms) VALUES (?, ?, ?, ?)')
     .run(filePath, noteId, size, mtimeMs);
+  sql(db, 'DELETE FROM note_checks WHERE path = ?').run(filePath);
+}
+
+// The file's content hash, read from disk only if this version is new to us.
+async function contentHash(db, filePath, size, mtimeMs, limit) {
+  const seen = sql(db, 'SELECT hash FROM note_checks WHERE path = ? AND size = ? AND mtime_ms = ?').get(filePath, size, mtimeMs);
+  if (seen) return seen.hash;
+  const hash = await limit(() => hashFile(filePath));
+  sql(db, 'INSERT OR REPLACE INTO note_checks (path, hash, size, mtime_ms) VALUES (?, ?, ?, ?)').run(filePath, hash, size, mtimeMs);
+  return hash;
+}
+
+// What is known about a file's note without reading the file: { found, settled }.
+// Unless settled, `found` is only the note last seen at that path (or null) and
+// resolveNote has to confirm it.
+function peekNote(db, filePath, size, mtimeMs) {
+  const known = byPath(db, filePath);
+  if (known) {
+    return { found: noteById(db, known.note_id), settled: known.size === size && known.mtime_ms === mtimeMs };
+  }
+  // An empty file is usually one caught mid-write; its hash must not be linked.
+  return { found: null, settled: !size || !sql(db, 'SELECT 1 FROM note_hashes WHERE size = ? LIMIT 1').get(size) };
 }
 
 // The note ({ noteId, note }) that applies to the file on disk, or null.
 // Records what it learns: a new location of noted content, or new content at a
 // noted location. `limit` bounds concurrent hashing.
 async function resolveNote(db, filePath, size, mtimeMs, limit = (fn) => fn()) {
-  const known = byPath(db, filePath);
-  if (known && known.size === size && known.mtime_ms === mtimeMs) return noteById(db, known.note_id);
-  // An empty file is usually one caught mid-write; its hash must not be linked.
+  const { found, settled } = peekNote(db, filePath, size, mtimeMs);
+  if (settled) return found;
   if (!size) return null;
-  if (!known && !sql(db, 'SELECT 1 FROM note_hashes WHERE size = ? LIMIT 1').get(size)) return null;
 
-  const hash = await limit(() => hashFile(filePath));
+  const hash = await contentHash(db, filePath, size, mtimeMs, limit);
   // Re-read after the await: the note may have been cleared while hashing.
   const match = byHash(db, hash) || byPath(db, filePath);
   if (!match) return null;
@@ -66,18 +87,22 @@ async function setNote(db, filePath, body) {
   return { noteId, note: text };
 }
 
+const PATH_TABLES = ['note_paths', 'note_checks'];
+
 // Drops the location record for a path, or for everything inside a folder, so
 // that an unrelated file landing there later doesn't inherit the note. Prefix
 // lengths are SQLite's own: JS counts an emoji as two characters.
 function forgetPath(db, target) {
-  sql(db, 'DELETE FROM note_paths WHERE path = @target OR substr(path, 1, length(@prefix)) = @prefix')
-    .run({ target, prefix: target + '/' });
+  for (const table of PATH_TABLES) {
+    sql(db, `DELETE FROM ${table} WHERE path = @target OR substr(path, 1, length(@prefix)) = @prefix`)
+      .run({ target, prefix: target + '/' });
+  }
 }
 
 // Carries the location records along when the app renames or moves a file.
 function movePath(db, from, to) {
   forgetPath(db, to);
-  sql(db, 'UPDATE note_paths SET path = ? WHERE path = ?').run(to, from);
+  for (const table of PATH_TABLES) sql(db, `UPDATE ${table} SET path = ? WHERE path = ?`).run(to, from);
 }
 
 // Forgets a file that is gone. If the watched root is gone too, its drive was
@@ -89,8 +114,10 @@ function forgetIfDeleted(db, rootDir, filePath) {
 // Forgets records under rootDir whose file disappeared while unwatched.
 function pruneMissing(db, rootDir) {
   const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
-  const rows = sql(db, 'SELECT path FROM note_paths WHERE substr(path, 1, length(@prefix)) = @prefix').all({ prefix });
-  for (const { path } of rows) forgetIfDeleted(db, rootDir, path);
+  for (const table of PATH_TABLES) {
+    const rows = sql(db, `SELECT path FROM ${table} WHERE substr(path, 1, length(@prefix)) = @prefix`).all({ prefix });
+    for (const { path } of rows) forgetIfDeleted(db, rootDir, path);
+  }
 }
 
-module.exports = { resolveNote, setNote, forgetPath, forgetIfDeleted, movePath, pruneMissing };
+module.exports = { peekNote, resolveNote, setNote, forgetPath, forgetIfDeleted, movePath, pruneMissing };

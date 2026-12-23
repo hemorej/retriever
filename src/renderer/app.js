@@ -802,6 +802,7 @@
         return (f && state.notes.get(f.noteId)) || '';
       }
       function setFileNote(p, noteId, note) {
+        if (noteId === undefined) return; // not known yet; a 'note' event may follow
         const f = state.files.get(p);
         if (f) f.noteId = noteId;
         if (noteId) state.notes.set(noteId, note);
@@ -893,6 +894,8 @@
           meta.path = evt.filePath;
           meta.name = basename(evt.filePath);
           meta.dir = dirname(evt.filePath);
+          meta.size = evt.size;
+          meta.mtimeMs = evt.mtimeMs;
           meta.lost = false;
           meta.lostAt = null;
           // A fresh scan has no entry for the old path, and the tag snapshot
@@ -901,7 +904,7 @@
           if (evt.tags && evt.tags.length && !(meta.tags && meta.tags.length)) meta.tags = [...evt.tags];
           if (evt.tags && evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
           state.files.set(evt.filePath, meta);
-          if (evt.noteId !== undefined) setFileNote(evt.filePath, evt.noteId, evt.note);
+          setFileNote(evt.filePath, evt.noteId, evt.note);
           // Group members are listed by path, so follow the file or it drops out of its group.
           for (const g of state.groups) {
             const m = g.memberPaths.indexOf(evt.from);
