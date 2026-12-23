@@ -1286,6 +1286,14 @@
         state.expandedGroups.has(gid) ? state.expandedGroups.delete(gid) : state.expandedGroups.add(gid);
         saveSession();
       }
+      // Applies to the groups shown in the grid; ones already in that state stay put.
+      function setAllGroupsExpanded(expanded) {
+        for (const e of gridEntries.value) {
+          if (e.type !== 'group') continue;
+          if (expanded) state.expandedGroups.add(e.group.id); else state.expandedGroups.delete(e.group.id);
+        }
+        saveSession();
+      }
       function addSelectionToGroup(gid) {
         const g = groupById.value.get(gid);
         if (!g) return;
@@ -2173,6 +2181,8 @@
           case 'save-rotation': saveRotationsToDisk(); break;
           case 'rescan': refreshFolder(); break;
           case 'group': groupSelection(); break;
+          case 'expand-all-groups': setAllGroupsExpanded(true); break;
+          case 'collapse-all-groups': setAllGroupsExpanded(false); break;
           case 'compare': openCompareView(); break;
           case 'tag:clear': clearTagsForSelection(); break;
           case 'rename': if (activePath.value) startInlineRename(activePath.value); break;
@@ -2193,6 +2203,7 @@
             selection: state.selection.length,
             comparable: comparableSelectionCount.value,
             compare: compareMode.value,
+            groups: gridEntries.value.filter((e) => e.type === 'group').length,
           }),
           (menuState) => window.retriever.setMenuState(menuState),
           { immediate: true, deep: true },

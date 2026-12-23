@@ -104,7 +104,7 @@ function startWatching(rootDir) {
 // clicks go back as a 'menu-action' IPC message. Items show their shortcut
 // via registerAccelerator:false — the renderer's own keydown handler stays
 // the single place shortcuts are actually handled.
-let menuState = { viewMode: 'grid', hasFolder: false, selection: 0, comparable: 0, compare: false };
+let menuState = { viewMode: 'grid', hasFolder: false, selection: 0, comparable: 0, compare: false, groups: 0 };
 
 function buildAppMenu() {
   const m = menuState;
@@ -144,6 +144,8 @@ function buildAppMenu() {
         item('Rescan Folder', 'rescan', m.viewMode === 'grid' && m.hasFolder, 'CmdOrCtrl+Alt+R'),
         { type: 'separator' },
         item('Group Selection', 'group', editable && m.selection >= 2, 'CmdOrCtrl+G'),
+        item('Expand All Groups', 'expand-all-groups', m.viewMode === 'grid' && m.groups > 0),
+        item('Collapse All Groups', 'collapse-all-groups', m.viewMode === 'grid' && m.groups > 0),
         item('Compare', 'compare', editable && m.comparable >= 2, 'P'),
         {
           label: 'Tag',
