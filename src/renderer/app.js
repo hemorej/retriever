@@ -161,8 +161,80 @@
       </div>`,
   };
 
+  // In-place editor for an image's note. Saves on blur or ⌘↩; esc reverts.
+  // Keyed by path at the call site, so one instance only ever edits one file.
+  // `save` and `close` are functions rather than events because they are still
+  // needed after unmounting, when Vue drops emitted events.
+  const NoteField = {
+    props: {
+      path: String, text: String, noteId: Number, autofocus: Boolean,
+      unsaved: String, // text left over from a save that failed
+      save: Function, // (path, body, noteId) => the stored text, or null if that failed
+      close: Function,
+    },
+    data() { return { draft: this.unsaved || this.text, saved: this.text }; },
+    watch: {
+      // An outside update (e.g. from a copy) only replaces an untouched draft.
+      text(next) { if (this.draft.trim() === this.saved) this.draft = next; this.saved = next; },
+      autofocus(on) { if (on) this.focus(); },
+    },
+    mounted() {
+      if (this.autofocus) this.focus();
+      window.addEventListener('beforeunload', this.saveOnExit);
+    },
+    beforeUnmount() {
+      window.removeEventListener('beforeunload', this.saveOnExit);
+      this.finish();
+    },
+    methods: {
+      // Retried next frame so the closing context menu doesn't keep focus.
+      focus() {
+        const go = () => this.$refs.input && this.$refs.input.focus();
+        go();
+        requestAnimationFrame(go);
+      },
+      // Resolves with whether the draft is stored.
+      commit() {
+        const body = this.draft.trim();
+        if (this.sending && this.sending.body === body) return this.sending.done;
+        if (body === this.saved) return Promise.resolve(true);
+        const done = this.save(this.path, body, this.noteId).then((stored) => {
+          if (this.sending === sending) this.sending = null;
+          if (stored === null) return false;
+          if (this.draft.trim() === body) this.draft = stored;
+          this.saved = stored;
+          return true;
+        });
+        const sending = { body, done };
+        this.sending = sending;
+        return done;
+      },
+      async finish() {
+        const { path, close } = this;
+        const stored = await this.commit();
+        if (stored && document.activeElement !== this.$refs.input) close(path);
+      },
+      onBlur() {
+        // Still the active element: only the window lost focus, so keep editing.
+        if (document.activeElement !== this.$refs.input) this.finish();
+      },
+      // No time to wait for anything once the page is going away.
+      saveOnExit() {
+        const body = this.draft.trim();
+        if (body !== this.saved) window.retriever.setNote(this.path, body, this.noteId, []);
+      },
+      revert(e) { this.draft = this.saved; e.target.blur(); },
+    },
+    template: `
+      <div class="note-field">
+        <div class="meta-label">note</div>
+        <textarea ref="input" v-model="draft" rows="2" placeholder="Type a note…" @blur="onBlur"
+                  @keydown.stop @keydown.esc="revert" @keydown.meta.enter="$event.target.blur()"></textarea>
+      </div>`,
+  };
+
   const ContextMenu = {
-    props: { x: Number, y: Number, isGroup: Boolean, canGroup: Boolean },
+    props: { x: Number, y: Number, isGroup: Boolean, canGroup: Boolean, canNote: Boolean, hasNote: Boolean },
     emits: ['action', 'close'],
     template: `
       <div class="context-menu" :style="{ left: x + 'px', top: y + 'px' }" @click.stop @contextmenu.prevent>
@@ -173,6 +245,8 @@
         <div class="item" @click="$emit('action', 'move')"><span>Move to…</span><span class="hint">›</span></div>
         <div class="item" @click="$emit('action', 'copy')"><span>Copy to…</span><span class="hint">›</span></div>
         <div class="item" @click="$emit('action', 'tag')"><span>Tag</span><span class="hint">›</span></div>
+        <div class="item" :class="{ disabled: !canNote }" @click="$emit('action', 'edit-note')"><span>{{ hasNote ? 'Edit note' : 'Add note' }}</span></div>
+        <div v-if="hasNote" class="item" :class="{ disabled: !canNote }" @click="$emit('action', 'clear-note')"><span>Clear notes</span></div>
         <div class="sep"></div>
         <div class="item" :class="{ disabled: !canGroup }" @click="$emit('action', 'group')"><span>Group selection</span><span class="hint">⌘G</span></div>
         <div class="item" @click="$emit('action', 'rotate')"><span>Rotate</span><span class="hint">[ ]</span></div>
@@ -512,7 +586,7 @@
             <div class="hairline"></div>
             <div style="display:flex;flex-direction:column;gap:5px">
               <div class="fp-section-label">Kept</div>
-              <div class="md-kept-note">Pixels, orientation, and Retriever's own tags and groups — those live in Retriever's catalog, not in the file.</div>
+              <div class="md-kept-note">Pixels, orientation, and Retriever's own tags, groups and notes — those live in Retriever's catalog, not in the file.</div>
             </div>
             <div class="md-keep-copy" @click="keepCopy = !keepCopy">
               <span class="checkbox" :class="{ checked: keepCopy }">✓</span>Keep an untouched copy in <span style="font-family:'Geist Mono',ui-monospace,monospace">_originals/</span>
@@ -582,13 +656,18 @@
 
   // ---------- root app ----------
   const App = {
-    components: { AppMark, Toast, ContextMenu, FolderContextMenu, RenameDialog, ConfirmDialog, ConflictDialog, TagMenu, FilterPanel, MassRenameDialog, CleanupDialog, ShortcutsSheet },
+    components: { AppMark, Toast, NoteField, ContextMenu, FolderContextMenu, RenameDialog, ConfirmDialog, ConflictDialog, TagMenu, FilterPanel, MassRenameDialog, CleanupDialog, ShortcutsSheet },
     setup() {
       const state = reactive({
         tabs: [{ id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', expandedFolders: null, expandedGroups: null, sheet: defaultSheet() }],
         activeTabId: null,
         files: reactive(new Map()),
         groups: [],
+        notes: reactive(new Map()), // noteId -> text, shared by every copy of an image
+        noteEditPath: null, // file whose note field was opened from the menu
+        noteDrafts: reactive(new Map()), // path -> note text that couldn't be saved
+        noteClearDialog: reactive({ open: false, path: null }),
+        aspects: reactive(new Map()), // path -> thumbnail width / height
         expandedGroups: reactive(new Set()),
         rotations: reactive({}),
         fileRev: reactive({}), // bumped when a file is rewritten on disk, to bust <img> caches
@@ -754,6 +833,112 @@
         }
       }
 
+      // ---------- notes ----------
+      function noteOf(p) {
+        const f = state.files.get(p);
+        return (f && state.notes.get(f.noteId)) || '';
+      }
+      function setFileNote(p, noteId, note) {
+        if (noteId === undefined) return; // not known yet; a 'note' event may follow
+        const f = state.files.get(p);
+        if (f) f.noteId = noteId;
+        if (noteId) state.notes.set(noteId, note);
+      }
+      // A note belongs to a single image: not to a multi-selection, and not to
+      // the cover of a collapsed group standing in for its members.
+      function canNote(p) {
+        if (!p || state.selection.length > 1) return false;
+        return !state.groups.some((g) => g.keyPath === p && !state.expandedGroups.has(g.id));
+      }
+      // Notes at their last known locations, so that tiles painted from a
+      // snapshot have them before the scan gets there. Newer events win.
+      async function hydrateNotes() {
+        try {
+          const all = await window.retriever.getAllNotes();
+          for (const [p, f] of state.files) {
+            if (f.noteId === undefined && all[p]) setFileNote(p, all[p].noteId, all[p].note);
+          }
+        } catch { /* the scan reports them too */ }
+      }
+      // Where files that left state.files went, for a note still being typed:
+      // path -> { size, mtimeMs, at, movedTo }.
+      const departed = new Map();
+      function noteDeparture(p, movedTo) {
+        const f = state.files.get(p);
+        if (f) departed.set(p, { size: f.size, mtimeMs: f.mtimeMs, at: Date.now(), movedTo });
+      }
+      // The current path of a file. A rename outside the app can show up as a
+      // removal and an unrelated add, in either order, so give it some time.
+      async function locateFile(p) {
+        for (let tries = 0; tries < 20; tries += 1) {
+          const f = state.files.get(p);
+          const gone = departed.get(p);
+          if (f ? !f.lost : !gone) return p;
+          if (gone && gone.movedTo) return locateFile(gone.movedTo);
+          if (gone && !f) {
+            const same = allFiles.value.filter((o) => !o.lost && o.addedAt > gone.at - 1000 && o.size === gone.size && o.mtimeMs === gone.mtimeMs);
+            if (same.length === 1) return same[0].path;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        return p;
+      }
+      // Saves run in order, so that each one knows the note the last created.
+      // Resolves with the stored text, or null if saving failed.
+      let noteSaves = Promise.resolve();
+      function saveNote(p, body, noteId) {
+        const result = noteSaves.then(() => writeNote(p, body, noteId));
+        noteSaves = result;
+        return result;
+      }
+      async function writeNote(from, body, noteId) {
+        try {
+          const p = await locateFile(from);
+          const f = state.files.get(p);
+          const knownId = (f && f.noteId) || noteId || null;
+          const candidates = f ? allFiles.value.filter((o) => o.size === f.size && o.path !== p && !o.lost).map((o) => o.path) : [];
+          const res = await window.retriever.setNote(p, body, knownId, candidates);
+          flushFsEvents(); // events sent before this reply must not undo it
+          if (!res.noteId) state.notes.delete(knownId);
+          setFileNote(p, res.noteId, res.note);
+          state.noteDrafts.delete(from);
+          if (res.merged) toast('This image already had a note — your text was added below it.', 'notice');
+          return res.note || '';
+        } catch (e) {
+          state.noteDrafts.set(from, body);
+          toast(`Couldn’t save the note: ${e.message}`, 'error');
+          return null;
+        }
+      }
+      function closeNote(p) {
+        state.noteDrafts.delete(p);
+        if (state.noteEditPath === p) state.noteEditPath = null;
+      }
+      function commitNoteClear() {
+        const p = state.noteClearDialog.path;
+        state.noteClearDialog.open = false;
+        saveNote(p, '', (state.files.get(p) || {}).noteId);
+      }
+      function showNoteField(p) {
+        return canNote(p) && !!(noteOf(p) || state.noteEditPath === p || state.noteDrafts.has(p));
+      }
+      function onThumbLoad(p, e) {
+        const { naturalWidth: w, naturalHeight: h } = e.target;
+        if (w && h) state.aspects.set(p, w / h);
+      }
+      // Pins the dot to the corner of the picture itself, which `contain` leaves
+      // smaller than its cell; a quarter turn swaps its visible sides.
+      function noteDotStyle(p) {
+        const ar = state.aspects.get(p) || 1;
+        const w = `min(100cqw, 100cqh * ${ar})`;
+        const h = `min(100cqh, 100cqw / ${ar})`;
+        const sideways = (state.rotations[p] || 0) % 180 !== 0;
+        return {
+          top: `calc(50% - ${sideways ? w : h} / 2 + 4px)`,
+          right: `calc(50% - ${sideways ? h : w} / 2 + 4px)`,
+        };
+      }
+
       function applyFsEvent(evt, counts) {
         if (evt.type === 'added') {
           if (!isImagePath(evt.filePath)) return;
@@ -763,6 +948,7 @@
             if (already) {
               already.size = evt.size;
               already.mtimeMs = evt.mtimeMs;
+              setFileNote(evt.filePath, evt.noteId, evt.note);
               return; // just a background re-confirmation of a snapshot-seeded tile
             }
           }
@@ -774,11 +960,15 @@
             lost: false, lostAt: null, addedAt: Date.now(),
             info: null, dims: null, size: evt.size, mtimeMs: evt.mtimeMs,
           });
+          setFileNote(evt.filePath, evt.noteId, evt.note);
           counts.added += 1;
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
           if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; }
+        } else if (evt.type === 'note') {
+          setFileNote(evt.filePath, evt.noteId, evt.note);
         } else if (evt.type === 'removed') {
+          noteDeparture(evt.filePath);
           state.files.delete(evt.filePath);
           const renamedTo = pendingRenames.get(evt.filePath);
           if (renamedTo) {
@@ -789,16 +979,21 @@
           counts.removed += 1;
         } else if (evt.type === 'lost') {
           const f = state.files.get(evt.filePath);
+          noteDeparture(evt.filePath);
           if (f) { f.lost = true; f.lostAt = Date.now(); }
           counts.lost += 1;
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
           const meta = prev || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
+          noteDeparture(evt.from, evt.filePath);
+          if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
           state.files.delete(evt.from);
           meta.path = evt.filePath;
           meta.name = basename(evt.filePath);
           meta.dir = dirname(evt.filePath);
+          meta.size = evt.size;
+          meta.mtimeMs = evt.mtimeMs;
           meta.lost = false;
           meta.lostAt = null;
           // A fresh scan has no entry for the old path, and the tag snapshot
@@ -807,6 +1002,7 @@
           if (evt.tags && evt.tags.length && !(meta.tags && meta.tags.length)) meta.tags = [...evt.tags];
           if (evt.tags && evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
           state.files.set(evt.filePath, meta);
+          setFileNote(evt.filePath, evt.noteId, evt.note);
           // Group members are listed by path, so follow the file or it drops out of its group.
           for (const g of state.groups) {
             const m = g.memberPaths.indexOf(evt.from);
@@ -1522,7 +1718,7 @@
         if (!state.selection.includes(p)) selectSingle(p);
         state.contextMenu.open = true;
         state.contextMenu.x = Math.min(e.clientX, window.innerWidth - 236);
-        state.contextMenu.y = Math.min(e.clientY, window.innerHeight - 320);
+        state.contextMenu.y = Math.min(e.clientY, window.innerHeight - 400);
         state.contextMenu.targetPath = p;
       }
       function handleContextAction(action) {
@@ -1535,6 +1731,8 @@
           case 'move': moveOrCopySelection('move'); break;
           case 'copy': moveOrCopySelection('copy'); break;
           case 'tag': state.tagMenu.open = true; state.tagMenu.x = state.contextMenu.x + 10; state.tagMenu.y = state.contextMenu.y + 10; break;
+          case 'edit-note': state.noteEditPath = p; selectSingle(p); break;
+          case 'clear-note': Object.assign(state.noteClearDialog, { open: true, path: p }); break;
           case 'group': groupSelection(); break;
           case 'rotate': rotateSelection(90); break;
           case 'save-rotation': saveRotationsToDisk(); break;
@@ -1816,6 +2014,7 @@
           }
           state.indexing.active = false;
           state.hasIndexedOnce = true;
+          hydrateNotes();
         } else {
           seededPaths = null;
           confirmedPaths = null;
@@ -2104,6 +2303,7 @@
           else if (state.fileRenameDialog.open) state.fileRenameDialog.open = false;
           else if (state.folderDeleteDialog.open) state.folderDeleteDialog.open = false;
           else if (state.fileDeleteDialog.open) state.fileDeleteDialog.open = false;
+          else if (state.noteClearDialog.open) state.noteClearDialog.open = false;
           else if (state.openEditorDialog.open) state.openEditorDialog.open = false;
           else if (state.tagMenu.open) state.tagMenu.open = false;
           else if (state.renameDialogOpen) state.renameDialogOpen = false;
@@ -2206,7 +2406,7 @@
         // Bare-key accelerators (1–4, 0, [, ], P, O) still reach the menu on
         // macOS while a text field has focus, bypassing onKeydown's typing
         // guard — so skip them here when the user is typing.
-        const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor'].includes(id);
+        const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
         if (bareKey && (state.inlineRenamePath || isTypingTarget(document.activeElement))) return;
         switch (id) {
           case 'rotate-left': rotateSelection(-90); break;
@@ -2367,6 +2567,7 @@
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
         openViewer, backToGrid, stepViewer, ensureFileInfo,
         selectTab, addTab, closeTab, folderTree, selectFolder, subfolderEntries, loadSubfolders, otherFilesNote, previewSrc, gridThumbSrc,
+        noteOf, canNote, showNoteField, saveNote, closeNote, commitNoteClear, onThumbLoad, noteDotStyle,
         undo, onSliderPointerDown, onSheetSliderPointerDown, toast, onImageLoad,
       };
     },
@@ -2573,7 +2774,8 @@
                        @click="onTileClick($event, entry.file.path)" @dblclick="openViewer(entry.file.path)"
                        @contextmenu="openFileContextMenu($event, entry.file.path)">
                     <div class="tile-thumb">
-                      <img draggable="false" loading="lazy" :src="gridThumbSrc(entry.file.path)" :style="{ transform: 'rotate(' + (state.rotations[entry.file.path] || 0) + 'deg)' }" />
+                      <img draggable="false" loading="lazy" :src="gridThumbSrc(entry.file.path)" :style="{ transform: 'rotate(' + (state.rotations[entry.file.path] || 0) + 'deg)' }" @load="onThumbLoad(entry.file.path, $event)" />
+                      <span v-if="noteOf(entry.file.path)" class="note-dot" :style="noteDotStyle(entry.file.path)"></span>
                     </div>
                     <div v-if="state.inlineRenamePath === entry.file.path" class="tile-rename" @click.stop>
                       <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
@@ -2596,7 +2798,10 @@
                     <div class="tile-grid" :style="{ '--row-h': 'auto', '--cols': Math.min(entry.members.length, 6) }">
                       <div v-for="p in entry.members" :key="p" class="tile"
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
-                        <div class="tile-thumb"><img :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" /></div>
+                        <div class="tile-thumb">
+                          <img :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" @load="onThumbLoad(p, $event)" />
+                          <span v-if="noteOf(p)" class="note-dot" :style="noteDotStyle(p)"></span>
+                        </div>
                         <div v-if="state.inlineRenamePath === p" class="tile-rename" @click.stop @dblclick.stop>
                           <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
                         </div>
@@ -2619,6 +2824,7 @@
                             <img draggable="false" loading="lazy" :src="gridThumbSrc(p)" :style="{ '--rot': (state.rotations[p] || 0) + 'deg' }" />
                           </div>
                         </div>
+                        <span v-if="entry.group.memberPaths.some(noteOf)" class="note-dot"></span>
                         <div class="stack-pill" @click.stop="toggleExpand(entry.group.id)">▸ {{ entry.group.memberPaths.length }}</div>
                       </div>
                     </div>
@@ -2636,7 +2842,7 @@
             </template>
 
             <context-menu v-if="state.contextMenu.open" :x="state.contextMenu.x" :y="state.contextMenu.y"
-                           :can-group="state.selection.length >= 2" @action="handleContextAction"></context-menu>
+                           :can-group="state.selection.length >= 2" :can-note="canNote(state.contextMenu.targetPath)" :has-note="!!noteOf(state.contextMenu.targetPath)" @action="handleContextAction"></context-menu>
             <tag-menu v-if="state.tagMenu.open" :x="state.tagMenu.x" :y="state.tagMenu.y" @pick="pickFromTagMenu" @click.stop></tag-menu>
           </div>
 
@@ -2665,6 +2871,9 @@
               <div><div class="meta-label">modified</div><div class="meta-value">{{ fmtDate(activeFile.info && activeFile.info.mtimeMs) }}</div></div>
               <div><div class="meta-label">group</div><div class="meta-value accent">{{ activeGroupId ? (groupById.get(activeGroupId).name + ' (' + groupById.get(activeGroupId).memberPaths.length + ')') : '—' }}</div></div>
             </div>
+            <note-field v-if="showNoteField(activePath)" :key="activePath"
+                          :path="activePath" :text="noteOf(activePath)" :note-id="activeFile && activeFile.noteId" :autofocus="state.noteEditPath === activePath"
+                          :unsaved="state.noteDrafts.get(activePath)" :save="saveNote" :close="closeNote"></note-field>
           </div>
           <div class="info-actions">
             <div class="info-btn">All metadata ▾</div>
@@ -2767,17 +2976,17 @@
           </template>
 
           <context-menu v-if="state.contextMenu.open" :x="state.contextMenu.x" :y="state.contextMenu.y"
-                         :can-group="state.selection.length >= 2" @action="handleContextAction"></context-menu>
+                         :can-group="state.selection.length >= 2" :can-note="canNote(state.contextMenu.targetPath)" :has-note="!!noteOf(state.contextMenu.targetPath)" @action="handleContextAction"></context-menu>
           <tag-menu v-if="state.tagMenu.open" :x="state.tagMenu.x" :y="state.tagMenu.y" @pick="pickFromTagMenu" @click.stop></tag-menu>
         </div>
 
-        <div class="info-strip" style="height:112px" v-if="compareMode">
+        <div class="info-strip viewer" v-if="compareMode">
           <div style="display:flex;flex-direction:column;gap:6px;min-width:250px">
             <div class="info-name">Comparing {{ state.comparePaths.length }} images</div>
             <div class="info-path">Click a tile to view it full-size · esc to exit compare</div>
           </div>
         </div>
-        <div class="info-strip" style="height:112px" v-else-if="activeFile && !activeFile.lost">
+        <div class="info-strip viewer" v-else-if="activeFile && !activeFile.lost">
           <div style="display:flex;flex-direction:column;gap:6px;min-width:250px">
             <div class="info-name">{{ activeFile.name }}</div>
             <div class="info-path">{{ shortenPath(activeFile.dir) }}</div>
@@ -2785,11 +2994,16 @@
               <span v-for="t in activeFile.tags" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
             </div>
           </div>
+          <div class="info-main">
           <div class="meta-grid cols-4">
             <div><div class="meta-label">dimensions</div><div class="meta-value">{{ activeFile.dims ? (activeFile.dims.w + ' × ' + activeFile.dims.h) : '—' }}</div></div>
             <div><div class="meta-label">size</div><div class="meta-value">{{ fmtBytes(activeFile.info && activeFile.info.size) }}</div></div>
             <div><div class="meta-label">modified</div><div class="meta-value">{{ fmtDate(activeFile.info && activeFile.info.mtimeMs) }}</div></div>
             <div><div class="meta-label">orientation</div><div class="meta-value">{{ state.rotations[activeFile.path] ? ('rotated ' + state.rotations[activeFile.path] + '° cw') : 'as shot' }}</div></div>
+          </div>
+          <note-field v-if="showNoteField(activePath)" :key="activePath"
+                          :path="activePath" :text="noteOf(activePath)" :note-id="activeFile && activeFile.noteId" :autofocus="state.noteEditPath === activePath"
+                          :unsaved="state.noteDrafts.get(activePath)" :save="saveNote" :close="closeNote"></note-field>
           </div>
         </div>
         <div class="statusbar">
@@ -2983,6 +3197,11 @@
                       :message="'Move “' + basename(state.folderDeleteDialog.path) + '” and everything inside it to the Trash?'"
                       confirm-label="Move to Trash"
                       @close="state.folderDeleteDialog.open = false" @confirm="commitFolderDelete"></confirm-dialog>
+
+      <confirm-dialog v-if="state.noteClearDialog.open" title="Clear notes"
+                      message="Delete this note? It is also removed from every copy of this image, and can’t be undone."
+                      confirm-label="Clear notes"
+                      @close="state.noteClearDialog.open = false" @confirm="commitNoteClear"></confirm-dialog>
 
       <conflict-dialog v-if="state.conflictPrompt.open" :name="state.conflictPrompt.name" :dest-name="state.conflictPrompt.destName"
                        :remaining="state.conflictPrompt.remaining" :mode="state.conflictPrompt.mode"

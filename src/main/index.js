@@ -9,6 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
 const db = require('./db');
+const notes = require('./notes');
 const { createWatcher, ensureTracked } = require('./watcher');
 const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
@@ -84,15 +85,39 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
 }
 
+// The window may already be closed when background work reports back.
+function sendFsEvent(event) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('fs-event', event);
+}
+
+// Note saves run one at a time; quitting waits for them (see 'will-quit').
+let noteQueue = Promise.resolve();
+let pendingNoteSaves = 0;
+function queueNoteSave(save) {
+  pendingNoteSaves += 1;
+  const result = noteQueue.then(save);
+  noteQueue = result.catch(() => {}).then(() => { pendingNoteSaves -= 1; });
+  return result;
+}
+
+// Tells the renderer which of `candidates` share a newly created note.
+async function reportNoteCopies(noteId, candidates) {
+  for (const filePath of candidates) {
+    try {
+      const { size, mtimeMs } = await statAsync(filePath);
+      const found = await notes.resolveNote(database, filePath, size, mtimeMs);
+      if (found && found.noteId === noteId) sendFsEvent({ type: 'note', filePath, ...found });
+    } catch { /* vanished or unreadable: the watcher will catch up */ }
+  }
+}
+
 function startWatching(rootDir) {
   if (watcher) watcher.close();
   watchedRoot = rootDir;
   watcher = createWatcher({
     rootDir,
     database,
-    onEvent: (event) => {
-      mainWindow.webContents.send('fs-event', event);
-    },
+    onEvent: sendFsEvent,
   });
 }
 
@@ -283,6 +308,20 @@ app.whenReady().then(() => {
 
   ipcMain.handle('get-all-groups', () => db.getAllGroups(database));
 
+  // Bulk note lookup, like get-all-tags: { path: { noteId, note } }.
+  ipcMain.handle('get-all-notes', () => notes.getAllNotes(database));
+
+  // Saves (or, with a blank body, deletes) an image's note; see notes.setNote
+  // for `knownId` and the result. `candidates` are other files of the same size:
+  // existing copies among them follow as 'note' events, since telling them apart
+  // can mean reading every one.
+  ipcMain.handle('set-note', async (_event, { filePath, body, knownId, candidates }) => {
+    const result = await queueNoteSave(() => notes.setNote(database, filePath, body, knownId));
+    sendFsEvent({ type: 'note', filePath, noteId: result.noteId, note: result.note });
+    if (result.created) reportNoteCopies(result.noteId, candidates);
+    return result;
+  });
+
   // Preload runs sandboxed and can't require('os')/require('path') itself,
   // so the renderer asks main for these instead of reading them locally.
   ipcMain.handle('get-home-dir', () => os.homedir());
@@ -325,6 +364,7 @@ app.whenReady().then(() => {
       n += 1;
       candidate = path.join(dir, `${base}-${n}${ext}`);
     }
+    notes.forgetPath(database, candidate); // a deleted file's leftover record
     await fs.promises.copyFile(filePath, candidate);
     return candidate;
   });
@@ -338,6 +378,7 @@ app.whenReady().then(() => {
       throw new Error(`${newName} already exists in this folder`);
     }
     await fs.promises.rename(filePath, newPath);
+    notes.movePath(database, filePath, newPath);
     return newPath;
   });
 
@@ -346,6 +387,7 @@ app.whenReady().then(() => {
   // delete is.
   ipcMain.handle('trash-path', async (_event, targetPath) => {
     await shell.trashItem(targetPath);
+    notes.forgetPath(database, targetPath);
   });
 
   ipcMain.handle('choose-destination-folder', async () => {
@@ -378,9 +420,13 @@ app.whenReady().then(() => {
         if (action === 'skip' && fs.existsSync(target)) { result.skipped += 1; continue; }
         // Never trash a directory that merely shares the file's name.
         const replacing = action === 'replace' && fs.existsSync(target) && fs.statSync(target).isFile();
-        if (replacing) await shell.trashItem(target);
+        if (replacing) {
+          await shell.trashItem(target);
+          notes.forgetPath(database, target);
+        }
         const dest = replacing ? target : uniqueDestPath(destDir, filePath);
         if (mode === 'copy') {
+          notes.forgetPath(database, dest); // a deleted file's leftover record
           await fs.promises.copyFile(filePath, dest);
         } else {
           try {
@@ -390,6 +436,7 @@ app.whenReady().then(() => {
             await fs.promises.copyFile(filePath, dest);
             await fs.promises.unlink(filePath);
           }
+          notes.movePath(database, filePath, dest);
         }
         result.done.push(dest);
         if (replacing) result.replaced += 1;
@@ -428,27 +475,30 @@ app.whenReady().then(() => {
         if (!fs.existsSync(backupPath)) await fs.promises.copyFile(filePath, backupPath);
       }
       await fs.promises.writeFile(filePath, stripped);
+      await rehash(filePath);
       results.push({ filePath, skipped: false });
     }
     return results;
   });
 
-  // Writes pending rotations to disk losslessly (see rotate-worker.js). Since
-  // identity is the content hash, a tracked file's row is re-hashed afterwards
-  // so its tags and group membership stay attached to the rotated bytes.
+  // Identity is the content hash, so after the app rewrites a file its tracked
+  // row and its note must follow the new bytes, or tags, groups and notes come
+  // loose.
+  async function rehash(filePath) {
+    try {
+      const { size, mtimeMs } = await statAsync(filePath);
+      const row = db.getByPath(database, filePath);
+      if (row) db.updateContent(database, row.id, await hashFile(filePath), size, mtimeMs);
+      await notes.resolveNote(database, filePath, size, mtimeMs);
+    } catch (err) {
+      console.error('[rehash] failed for', filePath, err);
+    }
+  }
+
+  // Writes pending rotations to disk losslessly (see rotate-worker.js).
   ipcMain.handle('rotate-files', async (_event, items) => {
     const results = await rotateFiles(items);
-    for (const r of results) {
-      if (!r.ok) continue;
-      const row = db.getByPath(database, r.filePath);
-      if (!row) continue;
-      try {
-        const { size, mtimeMs } = await statAsync(r.filePath);
-        db.updateContent(database, row.id, await hashFile(r.filePath), size, mtimeMs);
-      } catch (err) {
-        console.error('[rotate] re-hash failed for', r.filePath, err);
-      }
-    }
+    for (const r of results) if (r.ok) await rehash(r.filePath);
     return results;
   });
 
@@ -667,6 +717,13 @@ app.whenReady().then(() => {
       // Non-critical — worst case is losing tab restore on next launch.
     }
   });
+});
+
+// A note typed right up to ⌘Q is sent as the window closes; let it reach the db.
+app.on('will-quit', (event) => {
+  if (!pendingNoteSaves) return;
+  event.preventDefault();
+  noteQueue.then(() => app.quit());
 });
 
 app.on('window-all-closed', () => {

@@ -38,6 +38,36 @@ CREATE TABLE IF NOT EXISTS group_members (
   PRIMARY KEY (group_id, file_id)
 );
 
+-- Image notes (see notes.js). AUTOINCREMENT: the renderer caches by id.
+CREATE TABLE IF NOT EXISTS notes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  body       TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_hashes (
+  hash    TEXT PRIMARY KEY,
+  note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  size    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_paths (
+  path     TEXT PRIMARY KEY,
+  note_id  INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+  size     INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL
+);
+
+-- Hashes of files that merely share a noted image's size, so that each scan
+-- doesn't have to read them again.
+CREATE TABLE IF NOT EXISTS note_checks (
+  path     TEXT PRIMARY KEY,
+  hash     TEXT NOT NULL,
+  size     INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_note_hashes_size ON note_hashes(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
 CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
 `;
@@ -79,10 +109,11 @@ function getLostBySize(db, size) {
 }
 
 // Present tracked rows whose path starts with prefix (a root dir + '/').
+// The length is SQLite's own: JS counts an emoji as two characters.
 function getTrackedUnder(db, prefix) {
   return db
-    .prepare("SELECT id, path FROM files WHERE path IS NOT NULL AND substr(path, 1, ?) = ?")
-    .all(prefix.length, prefix);
+    .prepare("SELECT id, path FROM files WHERE path IS NOT NULL AND substr(path, 1, length(@prefix)) = @prefix")
+    .all({ prefix });
 }
 
 // Every tracked file whose path is currently NULL (missing from disk).
