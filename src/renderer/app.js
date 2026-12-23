@@ -584,7 +584,7 @@
     components: { AppMark, Toast, ContextMenu, FolderContextMenu, RenameDialog, ConfirmDialog, ConflictDialog, TagMenu, FilterPanel, MassRenameDialog, CleanupDialog, ShortcutsSheet },
     setup() {
       const state = reactive({
-        tabs: [{ id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', expandedFolders: null, sheet: defaultSheet() }],
+        tabs: [{ id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', expandedFolders: null, expandedGroups: null, sheet: defaultSheet() }],
         activeTabId: null,
         files: reactive(new Map()),
         groups: [],
@@ -713,6 +713,7 @@
       function snapshotCurrentTab(tab = activeTab.value) {
         if (!tab || !tab.rootDir) return;
         tab.expandedFolders = Array.from(state.expandedFolders);
+        tab.expandedGroups = Array.from(state.expandedGroups);
         if (state.files.size === 0) return;
         tabSnapshots.set(tab.rootDir, Array.from(state.files.values(), (f) => ({ path: f.path, size: f.size, mtimeMs: f.mtimeMs })));
       }
@@ -852,6 +853,7 @@
         const tab = activeTab.value;
         tab.rootDir = rootDir;
         tab.expandedFolders = null;
+        tab.expandedGroups = null;
         tab.watching = true;
         tab.label = basename(rootDir) || rootDir;
         tab.sheet = defaultSheet();
@@ -1268,10 +1270,13 @@
       function ungroup(gid) {
         const i = state.groups.findIndex((g) => g.id === gid);
         if (i !== -1) { state.expandedGroups.delete(gid); state.groups.splice(i, 1); }
+        // sqlite can reuse a deleted group's id, so no tab may keep it expanded.
+        for (const t of state.tabs) if (t.expandedGroups) t.expandedGroups = t.expandedGroups.filter((id) => id !== gid);
         window.retriever.deleteGroup(gid).catch((e) => toast(e.message, 'error'));
       }
       function toggleExpand(gid) {
         state.expandedGroups.has(gid) ? state.expandedGroups.delete(gid) : state.expandedGroups.add(gid);
+        saveSession();
       }
       function addSelectionToGroup(gid) {
         const g = groupById.value.get(gid);
@@ -1729,6 +1734,7 @@
         state.files.clear();
         state.groups = [];
         state.expandedGroups.clear();
+        for (const id of (tab.expandedGroups || [])) state.expandedGroups.add(id);
         state.selection = [];
         state.expandedFolders.clear();
         for (const p of (tab.expandedFolders || [])) state.expandedFolders.add(p);
@@ -1776,6 +1782,7 @@
         const tab = activeTab.value;
         if (!tab || !tab.rootDir) return;
         tab.folderFilter = state.folderFilter;
+        snapshotCurrentTab(tab); // activateTab restores expansion from the tab
         tabSnapshots.delete(tab.rootDir);
         toast('Rescanning folder…', 'notice');
         await activateTab(tab);
@@ -1790,7 +1797,8 @@
         saveSession();
       }
       function addTab() {
-        const t = { id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', folderFilter: null, expandedFolders: null, sheet: defaultSheet() };
+        snapshotCurrentTab();
+        const t = { id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', folderFilter: null, expandedFolders: null, expandedGroups: null, sheet: defaultSheet() };
         state.tabs.push(t);
         state.activeTabId = t.id;
         saveSession();
@@ -1824,7 +1832,7 @@
           // snapshotCurrentTab, reads back out of state.tabs (a reactive
           // Proxy) as a reactive-wrapped array — same issue as state.selection
           // above. IPC's structured clone throws on that, so re-flatten here.
-          tabs: state.tabs.map((t) => ({ rootDir: t.rootDir, label: t.label, folderFilter: t.folderFilter, expandedFolders: t.expandedFolders ? [...t.expandedFolders] : null })),
+          tabs: state.tabs.map((t) => ({ rootDir: t.rootDir, label: t.label, folderFilter: t.folderFilter, expandedFolders: t.expandedFolders ? [...t.expandedFolders] : null, expandedGroups: t.expandedGroups ? [...t.expandedGroups] : null })),
           activeIndex: Math.max(0, state.tabs.findIndex((t) => t.id === state.activeTabId)),
           snapshot: activeRoot ? (tabSnapshots.get(activeRoot) || []).slice(0, SNAPSHOT_PERSIST_CAP) : [],
           // Map doesn't survive JSON.stringify in main, and its values read
@@ -1850,6 +1858,7 @@
           id: uid('tab'), rootDir: t.rootDir || null, watching: false,
           label: t.label || 'Untitled', folderFilter: t.folderFilter || t.rootDir || null,
           expandedFolders: Array.isArray(t.expandedFolders) ? t.expandedFolders : null,
+          expandedGroups: Array.isArray(t.expandedGroups) ? t.expandedGroups : null,
           sheet: defaultSheet(),
         }));
         const active = state.tabs[session.activeIndex] || state.tabs[0];
