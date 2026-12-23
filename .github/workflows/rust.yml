@@ -10,9 +10,9 @@ on:
 
 jobs:
   test:
-    # Standard macOS runner: free for public repositories. The -large and
-    # -xlarge variants are billed, so don't switch to those.
-    runs-on: macos-15
+    # The crate has no macOS-specific code, and macOS runners are sometimes too
+    # scarce for the job to start. The shipped addon is built by `pnpm dist`.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
