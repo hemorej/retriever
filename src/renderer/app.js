@@ -163,17 +163,29 @@
 
   // In-place editor for an image's note. Saves on blur or ⌘↩; esc reverts.
   // Keyed by path at the call site, so one instance only ever edits one file.
+  // `save` and `close` are functions rather than events because they are still
+  // needed after unmounting, when Vue drops emitted events.
   const NoteField = {
-    props: { path: String, text: String, autofocus: Boolean },
-    emits: ['save', 'done'],
-    data() { return { draft: this.text, saved: this.text }; },
+    props: {
+      path: String, text: String, noteId: Number, autofocus: Boolean,
+      unsaved: String, // text left over from a save that failed
+      save: Function, // (path, body, noteId) => the stored text, or null if that failed
+      close: Function,
+    },
+    data() { return { draft: this.unsaved || this.text, saved: this.text }; },
     watch: {
       // An outside update (e.g. from a copy) only replaces an untouched draft.
-      text(next) { if (this.draft === this.saved) this.draft = next; this.saved = next; },
+      text(next) { if (this.draft.trim() === this.saved) this.draft = next; this.saved = next; },
       autofocus(on) { if (on) this.focus(); },
     },
-    mounted() { if (this.autofocus) this.focus(); },
-    beforeUnmount() { this.commit(); },
+    mounted() {
+      if (this.autofocus) this.focus();
+      window.addEventListener('beforeunload', this.saveOnExit);
+    },
+    beforeUnmount() {
+      window.removeEventListener('beforeunload', this.saveOnExit);
+      this.finish();
+    },
     methods: {
       // Retried next frame so the closing context menu doesn't keep focus.
       focus() {
@@ -181,12 +193,36 @@
         go();
         requestAnimationFrame(go);
       },
+      // Resolves with whether the draft is stored.
       commit() {
-        if (this.draft.trim() === this.saved) return;
-        this.saved = this.draft.trim();
-        this.$emit('save', this.path, this.saved);
+        const body = this.draft.trim();
+        if (this.sending && this.sending.body === body) return this.sending.done;
+        if (body === this.saved) return Promise.resolve(true);
+        const done = this.save(this.path, body, this.noteId).then((stored) => {
+          if (this.sending === sending) this.sending = null;
+          if (stored === null) return false;
+          if (this.draft.trim() === body) this.draft = stored;
+          this.saved = stored;
+          return true;
+        });
+        const sending = { body, done };
+        this.sending = sending;
+        return done;
       },
-      onBlur() { this.commit(); this.$emit('done'); },
+      async finish() {
+        const { path, close } = this;
+        const stored = await this.commit();
+        if (stored && document.activeElement !== this.$refs.input) close(path);
+      },
+      onBlur() {
+        // Still the active element: only the window lost focus, so keep editing.
+        if (document.activeElement !== this.$refs.input) this.finish();
+      },
+      // No time to wait for anything once the page is going away.
+      saveOnExit() {
+        const body = this.draft.trim();
+        if (body !== this.saved) window.retriever.setNote(this.path, body, this.noteId, []);
+      },
       revert(e) { this.draft = this.saved; e.target.blur(); },
     },
     template: `
@@ -629,6 +665,7 @@
         groups: [],
         notes: reactive(new Map()), // noteId -> text, shared by every copy of an image
         noteEditPath: null, // file whose note field was opened from the menu
+        noteDrafts: reactive(new Map()), // path -> note text that couldn't be saved
         noteClearDialog: reactive({ open: false, path: null }),
         aspects: reactive(new Map()), // path -> thumbnail width / height
         expandedGroups: reactive(new Set()),
@@ -813,20 +850,77 @@
         if (!p || state.selection.length > 1) return false;
         return !state.groups.some((g) => g.keyPath === p && !state.expandedGroups.has(g.id));
       }
-      async function saveNote(p, body) {
-        const f = state.files.get(p);
-        if (!f) return;
-        const oldId = f.noteId;
-        const candidates = allFiles.value.filter((o) => o.size === f.size && o.path !== p && !o.lost).map((o) => o.path);
+      // Notes at their last known locations, so that tiles painted from a
+      // snapshot have them before the scan gets there. Newer events win.
+      async function hydrateNotes() {
         try {
-          const res = await window.retriever.setNote(p, body, candidates);
-          if (!res.noteId) { state.notes.delete(oldId); f.noteId = null; return; }
-          for (const q of res.paths) setFileNote(q, res.noteId, res.note);
-        } catch (e) { toast(`Couldn’t save the note: ${e.message}`, 'error'); }
+          const all = await window.retriever.getAllNotes();
+          for (const [p, f] of state.files) {
+            if (f.noteId === undefined && all[p]) setFileNote(p, all[p].noteId, all[p].note);
+          }
+        } catch { /* the scan reports them too */ }
+      }
+      // Where files that left state.files went, for a note still being typed:
+      // path -> { size, mtimeMs, at, movedTo }.
+      const departed = new Map();
+      function noteDeparture(p, movedTo) {
+        const f = state.files.get(p);
+        if (f) departed.set(p, { size: f.size, mtimeMs: f.mtimeMs, at: Date.now(), movedTo });
+      }
+      // The current path of a file. A rename outside the app can show up as a
+      // removal and an unrelated add, in either order, so give it some time.
+      async function locateFile(p) {
+        for (let tries = 0; tries < 20; tries += 1) {
+          const f = state.files.get(p);
+          const gone = departed.get(p);
+          if (f ? !f.lost : !gone) return p;
+          if (gone && gone.movedTo) return locateFile(gone.movedTo);
+          if (gone && !f) {
+            const same = allFiles.value.filter((o) => !o.lost && o.addedAt > gone.at - 1000 && o.size === gone.size && o.mtimeMs === gone.mtimeMs);
+            if (same.length === 1) return same[0].path;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        return p;
+      }
+      // Saves run in order, so that each one knows the note the last created.
+      // Resolves with the stored text, or null if saving failed.
+      let noteSaves = Promise.resolve();
+      function saveNote(p, body, noteId) {
+        const result = noteSaves.then(() => writeNote(p, body, noteId));
+        noteSaves = result;
+        return result;
+      }
+      async function writeNote(from, body, noteId) {
+        try {
+          const p = await locateFile(from);
+          const f = state.files.get(p);
+          const knownId = (f && f.noteId) || noteId || null;
+          const candidates = f ? allFiles.value.filter((o) => o.size === f.size && o.path !== p && !o.lost).map((o) => o.path) : [];
+          const res = await window.retriever.setNote(p, body, knownId, candidates);
+          flushFsEvents(); // events sent before this reply must not undo it
+          if (!res.noteId) state.notes.delete(knownId);
+          setFileNote(p, res.noteId, res.note);
+          state.noteDrafts.delete(from);
+          if (res.merged) toast('This image already had a note — your text was added below it.', 'notice');
+          return res.note || '';
+        } catch (e) {
+          state.noteDrafts.set(from, body);
+          toast(`Couldn’t save the note: ${e.message}`, 'error');
+          return null;
+        }
+      }
+      function closeNote(p) {
+        state.noteDrafts.delete(p);
+        if (state.noteEditPath === p) state.noteEditPath = null;
       }
       function commitNoteClear() {
+        const p = state.noteClearDialog.path;
         state.noteClearDialog.open = false;
-        saveNote(state.noteClearDialog.path, '');
+        saveNote(p, '', (state.files.get(p) || {}).noteId);
+      }
+      function showNoteField(p) {
+        return canNote(p) && !!(noteOf(p) || state.noteEditPath === p || state.noteDrafts.has(p));
       }
       function onThumbLoad(p, e) {
         const { naturalWidth: w, naturalHeight: h } = e.target;
@@ -874,6 +968,7 @@
         } else if (evt.type === 'note') {
           setFileNote(evt.filePath, evt.noteId, evt.note);
         } else if (evt.type === 'removed') {
+          noteDeparture(evt.filePath);
           state.files.delete(evt.filePath);
           const renamedTo = pendingRenames.get(evt.filePath);
           if (renamedTo) {
@@ -884,12 +979,15 @@
           counts.removed += 1;
         } else if (evt.type === 'lost') {
           const f = state.files.get(evt.filePath);
+          noteDeparture(evt.filePath);
           if (f) { f.lost = true; f.lostAt = Date.now(); }
           counts.lost += 1;
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
           const meta = prev || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
+          noteDeparture(evt.from, evt.filePath);
+          if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
           state.files.delete(evt.from);
           meta.path = evt.filePath;
           meta.name = basename(evt.filePath);
@@ -1902,6 +2000,7 @@
           }
           state.indexing.active = false;
           state.hasIndexedOnce = true;
+          hydrateNotes();
         } else {
           seededPaths = null;
           confirmedPaths = null;
@@ -2439,7 +2538,7 @@
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
         openViewer, backToGrid, stepViewer, ensureFileInfo,
         selectTab, addTab, closeTab, folderTree, selectFolder, subfolderEntries, loadSubfolders, otherFilesNote, previewSrc, gridThumbSrc,
-        noteOf, canNote, saveNote, commitNoteClear, onThumbLoad, noteDotStyle,
+        noteOf, canNote, showNoteField, saveNote, closeNote, commitNoteClear, onThumbLoad, noteDotStyle,
         undo, onSliderPointerDown, onSheetSliderPointerDown, toast, onImageLoad,
       };
     },
@@ -2743,9 +2842,9 @@
               <div><div class="meta-label">modified</div><div class="meta-value">{{ fmtDate(activeFile.info && activeFile.info.mtimeMs) }}</div></div>
               <div><div class="meta-label">group</div><div class="meta-value accent">{{ activeGroupId ? (groupById.get(activeGroupId).name + ' (' + groupById.get(activeGroupId).memberPaths.length + ')') : '—' }}</div></div>
             </div>
-            <note-field v-if="canNote(activePath) && (noteOf(activePath) || state.noteEditPath === activePath)" :key="activePath"
-                          :path="activePath" :text="noteOf(activePath)" :autofocus="state.noteEditPath === activePath"
-                          @save="saveNote" @done="state.noteEditPath = null"></note-field>
+            <note-field v-if="showNoteField(activePath)" :key="activePath"
+                          :path="activePath" :text="noteOf(activePath)" :note-id="activeFile && activeFile.noteId" :autofocus="state.noteEditPath === activePath"
+                          :unsaved="state.noteDrafts.get(activePath)" :save="saveNote" :close="closeNote"></note-field>
           </div>
           <div class="info-actions">
             <div class="info-btn">All metadata ▾</div>
@@ -2873,9 +2972,9 @@
             <div><div class="meta-label">modified</div><div class="meta-value">{{ fmtDate(activeFile.info && activeFile.info.mtimeMs) }}</div></div>
             <div><div class="meta-label">orientation</div><div class="meta-value">{{ state.rotations[activeFile.path] ? ('rotated ' + state.rotations[activeFile.path] + '° cw') : 'as shot' }}</div></div>
           </div>
-          <note-field v-if="canNote(activePath) && (noteOf(activePath) || state.noteEditPath === activePath)" :key="activePath"
-                          :path="activePath" :text="noteOf(activePath)" :autofocus="state.noteEditPath === activePath"
-                          @save="saveNote" @done="state.noteEditPath = null"></note-field>
+          <note-field v-if="showNoteField(activePath)" :key="activePath"
+                          :path="activePath" :text="noteOf(activePath)" :note-id="activeFile && activeFile.noteId" :autofocus="state.noteEditPath === activePath"
+                          :unsaved="state.noteDrafts.get(activePath)" :save="saveNote" :close="closeNote"></note-field>
           </div>
         </div>
         <div class="statusbar">

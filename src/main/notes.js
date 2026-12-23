@@ -68,23 +68,58 @@ async function resolveNote(db, filePath, size, mtimeMs, limit = (fn) => fn()) {
 }
 
 // Creates, updates or (with a blank body) deletes the note of the image at
-// filePath. Resolves with { noteId, note }, both null once deleted.
-async function setNote(db, filePath, body) {
-  const { size, mtimeMs } = await statAsync(filePath);
-  const current = await resolveNote(db, filePath, size, mtimeMs);
+// filePath. Resolves with { noteId, note }, both null once deleted, plus
+// `created` or `merged` when that happened.
+//
+// `knownId` is the note the user was looking at. If the image turns out to have
+// another one they weren't shown, it is never overwritten or deleted: the new
+// text is added below it.
+async function setNote(db, filePath, body, knownId = null) {
   const text = body.trim();
-  if (!text) {
-    if (current) sql(db, 'DELETE FROM notes WHERE id = ?').run(current.noteId);
-    return { noteId: null, note: null };
+  let stat = null;
+  let current;
+  try {
+    stat = await statAsync(filePath);
+    current = await resolveNote(db, filePath, stat.size, stat.mtimeMs);
+  } catch (err) {
+    // The file is out of reach, but an existing note can still be edited.
+    current = knownId && noteById(db, knownId);
+    if (!current) throw err;
   }
+  let hash;
+  if (!current && text) {
+    hash = await contentHash(db, filePath, stat.size, stat.mtimeMs, (fn) => fn());
+    const match = byHash(db, hash); // noted through a copy while hashing
+    if (match) {
+      link(db, match.note_id, filePath, hash, stat.size, stat.mtimeMs);
+      current = noteById(db, match.note_id);
+    }
+  }
+
   if (current) {
-    sql(db, 'UPDATE notes SET body = ?, updated_at = ? WHERE id = ?').run(text, Date.now(), current.noteId);
-    return { noteId: current.noteId, note: text };
+    const unseen = current.noteId !== knownId;
+    if (!text) {
+      if (unseen) return { ...current };
+      sql(db, 'DELETE FROM notes WHERE id = ?').run(current.noteId);
+      sql(db, 'DELETE FROM note_checks WHERE size NOT IN (SELECT size FROM note_hashes)').run();
+      return { noteId: null, note: null };
+    }
+    const merged = unseen && !text.includes(current.note);
+    const note = merged ? `${current.note}\n\n${text}` : text;
+    sql(db, 'UPDATE notes SET body = ?, updated_at = ? WHERE id = ?').run(note, Date.now(), current.noteId);
+    return { noteId: current.noteId, note, merged };
   }
-  const hash = await hashFile(filePath);
+  if (!text) return { noteId: null, note: null };
   const noteId = Number(sql(db, 'INSERT INTO notes (body, updated_at) VALUES (?, ?)').run(text, Date.now()).lastInsertRowid);
-  link(db, noteId, filePath, hash, size, mtimeMs);
-  return { noteId, note: text };
+  link(db, noteId, filePath, hash, stat.size, stat.mtimeMs);
+  return { noteId, note: text, created: true };
+}
+
+// Every known location of a note, as { path: { noteId, note } }.
+function getAllNotes(db) {
+  const rows = sql(db, `SELECT note_paths.path AS path, notes.id AS noteId, notes.body AS note
+                        FROM note_paths JOIN notes ON notes.id = note_paths.note_id`).all();
+  return Object.fromEntries(rows.map(({ path, noteId, note }) => [path, { noteId, note }]));
 }
 
 const PATH_TABLES = ['note_paths', 'note_checks'];
@@ -120,4 +155,4 @@ function pruneMissing(db, rootDir) {
   }
 }
 
-module.exports = { peekNote, resolveNote, setNote, forgetPath, forgetIfDeleted, movePath, pruneMissing };
+module.exports = { peekNote, resolveNote, setNote, getAllNotes, forgetPath, forgetIfDeleted, movePath, pruneMissing };

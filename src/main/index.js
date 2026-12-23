@@ -85,15 +85,39 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
 }
 
+// The window may already be closed when background work reports back.
+function sendFsEvent(event) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('fs-event', event);
+}
+
+// Note saves run one at a time; quitting waits for them (see 'will-quit').
+let noteQueue = Promise.resolve();
+let pendingNoteSaves = 0;
+function queueNoteSave(save) {
+  pendingNoteSaves += 1;
+  const result = noteQueue.then(save);
+  noteQueue = result.catch(() => {}).then(() => { pendingNoteSaves -= 1; });
+  return result;
+}
+
+// Tells the renderer which of `candidates` share a newly created note.
+async function reportNoteCopies(noteId, candidates) {
+  for (const filePath of candidates) {
+    try {
+      const { size, mtimeMs } = await statAsync(filePath);
+      const found = await notes.resolveNote(database, filePath, size, mtimeMs);
+      if (found && found.noteId === noteId) sendFsEvent({ type: 'note', filePath, ...found });
+    } catch { /* vanished or unreadable: the watcher will catch up */ }
+  }
+}
+
 function startWatching(rootDir) {
   if (watcher) watcher.close();
   watchedRoot = rootDir;
   watcher = createWatcher({
     rootDir,
     database,
-    onEvent: (event) => {
-      mainWindow.webContents.send('fs-event', event);
-    },
+    onEvent: sendFsEvent,
   });
 }
 
@@ -284,22 +308,18 @@ app.whenReady().then(() => {
 
   ipcMain.handle('get-all-groups', () => db.getAllGroups(database));
 
-  // Saves (or, with a blank body, deletes) an image's note. `candidates` are
-  // other files of the same size, so that existing copies pick it up at once;
-  // the returned `paths` are those that turned out to share it.
-  ipcMain.handle('set-note', async (_event, { filePath, body, candidates }) => {
-    const result = await notes.setNote(database, filePath, body);
-    const paths = [filePath];
-    if (result.noteId) {
-      for (const p of candidates) {
-        try {
-          const { size, mtimeMs } = await statAsync(p);
-          const found = await notes.resolveNote(database, p, size, mtimeMs);
-          if (found && found.noteId === result.noteId) paths.push(p);
-        } catch { /* vanished or unreadable: the watcher will catch up */ }
-      }
-    }
-    return { ...result, paths };
+  // Bulk note lookup, like get-all-tags: { path: { noteId, note } }.
+  ipcMain.handle('get-all-notes', () => notes.getAllNotes(database));
+
+  // Saves (or, with a blank body, deletes) an image's note; see notes.setNote
+  // for `knownId` and the result. `candidates` are other files of the same size:
+  // existing copies among them follow as 'note' events, since telling them apart
+  // can mean reading every one.
+  ipcMain.handle('set-note', async (_event, { filePath, body, knownId, candidates }) => {
+    const result = await queueNoteSave(() => notes.setNote(database, filePath, body, knownId));
+    sendFsEvent({ type: 'note', filePath, noteId: result.noteId, note: result.note });
+    if (result.created) reportNoteCopies(result.noteId, candidates);
+    return result;
   });
 
   // Preload runs sandboxed and can't require('os')/require('path') itself,
@@ -697,6 +717,13 @@ app.whenReady().then(() => {
       // Non-critical — worst case is losing tab restore on next launch.
     }
   });
+});
+
+// A note typed right up to ⌘Q is sent as the window closes; let it reach the db.
+app.on('will-quit', (event) => {
+  if (!pendingNoteSaves) return;
+  event.preventDefault();
+  noteQueue.then(() => app.quit());
 });
 
 app.on('window-all-closed', () => {
