@@ -16,9 +16,7 @@ pub fn generate(src: &Path, dest: &Path, max_dimension: u32, quality: &str, form
     let mut decoder = ImageReader::open(src)?.with_guessed_format()?.into_decoder()?;
     let icc = decoder.icc_profile()?;
     let orientation = decoder.orientation()?;
-    let mut img = DynamicImage::from_decoder(decoder)?;
-    // The output carries no EXIF, so rotate the pixels themselves.
-    img.apply_orientation(orientation);
+    let img = DynamicImage::from_decoder(decoder)?;
 
     let gray = !img.color().has_color();
     // An ICC profile must match the output's colour space (e.g. a CMYK
@@ -53,20 +51,32 @@ pub fn generate(src: &Path, dest: &Path, max_dimension: u32, quality: &str, form
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
     Resizer::new().resize(&source, &mut resized, &options)?;
 
+    // The output carries no EXIF, so rotate the pixels themselves. Only now
+    // that they're few: turning the full-size image costs more than the rest.
+    let pixels = resized.into_vec();
+    let mut out = if pixel_type == PixelType::U8 {
+        image::GrayImage::from_raw(out_w, out_h, pixels).map(DynamicImage::ImageLuma8)
+    } else {
+        image::RgbImage::from_raw(out_w, out_h, pixels).map(DynamicImage::ImageRgb8)
+    }
+    .ok_or("unexpected buffer size")?;
+    out.apply_orientation(orientation);
+    let (out_w, out_h) = (out.width(), out.height());
+
     let mut writer = BufWriter::new(File::create(dest)?);
     if format == "png" {
         let mut encoder = PngEncoder::new(&mut writer);
         if let Some(profile) = icc {
             encoder.set_icc_profile(profile)?;
         }
-        encoder.write_image(resized.buffer(), out_w, out_h, color)?;
+        encoder.write_image(out.as_bytes(), out_w, out_h, color)?;
     } else {
         let q = if quality == "best" { 92 } else { 75 };
         let mut encoder = JpegEncoder::new_with_quality(&mut writer, q);
         if let Some(profile) = icc {
             encoder.set_icc_profile(profile)?;
         }
-        encoder.write_image(resized.buffer(), out_w, out_h, color)?;
+        encoder.write_image(out.as_bytes(), out_w, out_h, color)?;
     }
     writer.flush()?;
     Ok(())
@@ -95,6 +105,31 @@ fn fit(width: u32, height: u32, max: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_the_thumbnail_upright() {
+        // 80x40, left half black, right half white, stored needing a quarter
+        // turn clockwise (orientation 6): upright, black is on top.
+        let img = image::RgbImage::from_fn(80, 40, |x, _| image::Rgb([if x < 40 { 0 } else { 255 }; 3]));
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&img).unwrap();
+        let mut exif = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        jpeg.splice(2..2, exif);
+
+        let dir = std::env::temp_dir();
+        let src = dir.join(format!("retriever-test-{}.jpg", std::process::id()));
+        let dest = dir.join(format!("retriever-test-{}.png", std::process::id()));
+        std::fs::write(&src, jpeg).unwrap();
+        generate(&src, &dest, 20, "normal", "png").unwrap();
+        let out = image::open(&dest).unwrap().into_rgb8();
+        std::fs::remove_file(&src).unwrap();
+        std::fs::remove_file(&dest).unwrap();
+
+        assert_eq!(out.dimensions(), (10, 20));
+        assert!(out.get_pixel(5, 2).0[0] < 40);
+        assert!(out.get_pixel(5, 17).0[0] > 215);
+    }
 
     #[test]
     fn fit_keeps_aspect_and_never_upscales() {
