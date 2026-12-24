@@ -1667,10 +1667,69 @@
       // Dragging an unselected tile drags just that tile; dragging a selected
       // one drags the whole selection. Group tiles stand in for all members.
       function onTileDragStart(e, p) {
-        if (!selectionSet.value.has(p)) selectSingle(p);
+        const wasSelected = selectionSet.value.has(p);
+        if (!wasSelected) selectSingle(p);
         const paths = expandGroups(state.selection);
         e.dataTransfer.setData('application/x-retriever-files', JSON.stringify(paths));
         e.dataTransfer.effectAllowed = 'move';
+        setStackDragImage(e, paths.length, wasSelected);
+      }
+      // A small stack under the cursor, so the drop target stays visible. Drawn
+      // from thumbnails already on screen: dragstart can't wait for a load.
+      function setStackDragImage(e, count, wasSelected) {
+        const tile = e.currentTarget;
+        const imgsIn = (el) => [...el.querySelectorAll('.tile-thumb > img, .front img')];
+        // An unselected tile drags alone; the DOM still marks the old selection.
+        const others = wasSelected ? [...document.querySelectorAll('.tile.selected')].filter((t) => t !== tile) : [];
+        const imgs = [tile, ...others].flatMap(imgsIn).filter((img) => img.complete && img.naturalWidth).slice(0, Math.min(count, 3));
+        if (!imgs.length) return;
+
+        const size = Math.round(tile.clientWidth / 3);
+        const step = 5;
+        const side = size + step * (imgs.length - 1);
+        const canvas = document.createElement('canvas');
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = canvas.height = Math.round(side * dpr);
+        canvas.style.cssText = `position:fixed;left:-9999px;top:0;width:${side}px;height:${side}px`;
+        const ctx = canvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        // Back to front, so the dragged tile ends up on top.
+        for (let i = imgs.length - 1; i >= 0; i--) {
+          const img = imgs[i];
+          const m = new DOMMatrix(getComputedStyle(img).transform);
+          const angle = Math.atan2(m.b, m.a);
+          const sideways = Math.abs(Math.sin(angle)) > 0.5;
+          const scale = size / Math.max(img.naturalWidth, img.naturalHeight);
+          const w = img.naturalWidth * scale, h = img.naturalHeight * scale;
+          ctx.save();
+          ctx.translate(size / 2 + step * i, size / 2 + step * i);
+          ctx.rotate(angle);
+          ctx.drawImage(img, -w / 2, -h / 2, w, h);
+          ctx.strokeStyle = 'rgba(255, 255, 255, .7)';
+          ctx.strokeRect(-w / 2 + .5, -h / 2 + .5, w - 1, h - 1);
+          ctx.restore();
+          // How big the top card looks, for placing the count on it.
+          if (i === 0 && count > 1) drawDragCount(ctx, count, (size + (sideways ? h : w)) / 2, (size - (sideways ? w : h)) / 2);
+        }
+
+        document.body.appendChild(canvas);
+        e.dataTransfer.setDragImage(canvas, 0, 0);
+        // The snapshot is taken after this handler returns.
+        setTimeout(() => canvas.remove(), 0);
+      }
+      function drawDragCount(ctx, count, right, top) {
+        const label = String(count);
+        ctx.font = '600 11px sans-serif';
+        const width = Math.max(18, ctx.measureText(label).width + 10);
+        ctx.fillStyle = 'rgba(0, 0, 0, .8)';
+        ctx.beginPath();
+        ctx.roundRect(right - width - 2, top + 2, width, 18, 9);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, right - 2 - width / 2, top + 11);
       }
       // Group tiles are selected by their key file but stand in for every member.
       function expandGroups(paths) {
@@ -2984,10 +3043,10 @@
                    </div>
                    <div class="group-band">
                     <div class="tile-grid" :style="{ '--row-h': 'auto', '--cols': Math.min(entry.members.length, 6) }">
-                      <div v-for="p in entry.members" :key="p" class="tile"
+                      <div v-for="p in entry.members" :key="p" class="tile" draggable="true" @dragstart="onTileDragStart($event, p)"
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
                         <div class="tile-thumb">
-                          <img :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" @load="onThumbLoad(p, $event)" />
+                          <img draggable="false" :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" @load="onThumbLoad(p, $event)" />
                           <span v-if="noteOf(p)" class="note-dot" :style="noteDotStyle(p)"></span>
                         </div>
                         <div v-if="state.inlineRenamePath === p" class="tile-rename" @click.stop @dblclick.stop>
