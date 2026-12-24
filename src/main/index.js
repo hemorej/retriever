@@ -35,6 +35,7 @@ let sessionPath;
 
 const EXTERNAL_EDITOR_APP = '/Applications/Affinity Photo 2.app';
 const PREVIEW_MAX_DIMENSION = 2000;
+const MAX_TRACKING = 4; // files hashed at once when tagging or grouping a selection
 
 // Same "-2, -3, …" collision scheme as duplicate-file, generalized to an
 // arbitrary destination directory (move/copy land files there, possibly
@@ -293,11 +294,30 @@ app.whenReady().then(() => {
     return { fileId: row.id, hash: row.hash, tags: db.getTagsForFile(database, row.id) };
   });
 
-  ipcMain.handle('untag-file', (_event, { filePath, tagName }) => {
-    const row = db.getByPath(database, filePath);
-    if (!row) return { tags: [] };
-    db.removeTag(database, row.id, tagName);
-    return { tags: db.getTagsForFile(database, row.id) };
+  // Tags a whole selection at once: `action` is 'set' (replacing any other tag),
+  // 'remove' or 'clear'. Files can fail individually, e.g. when they vanished:
+  // resolves with { done: [{ filePath, tags }], failed: [{ filePath, error }] }.
+  ipcMain.handle('tag-files', async (_event, { filePaths, action, tagName }) => {
+    const failed = [];
+    const rows = await mapLimit(filePaths, MAX_TRACKING, async (filePath) => {
+      try {
+        return action === 'set' ? await ensureTracked(database, filePath) : db.getByPath(database, filePath);
+      } catch (err) {
+        failed.push({ filePath, error: err.message });
+        return null;
+      }
+    });
+    const failedPaths = new Set(failed.map((f) => f.filePath));
+    const done = database.transaction(() => filePaths.flatMap((filePath, i) => {
+      if (failedPaths.has(filePath)) return [];
+      const row = rows[i];
+      if (!row) return [{ filePath, tags: [] }]; // untracked, so it has no tags to take away
+      if (action === 'set') db.setTag(database, row.id, tagName);
+      else if (action === 'remove') db.removeTag(database, row.id, tagName);
+      else db.clearTags(database, row.id);
+      return [{ filePath, tags: db.getTagsForFile(database, row.id) }];
+    }))();
+    return { done, failed };
   });
 
   ipcMain.handle('get-tags', (_event, filePath) => {
@@ -311,18 +331,16 @@ app.whenReady().then(() => {
   // Bulk tag lookup for renderer startup hydration — { path: [tagNames] }.
   ipcMain.handle('get-all-tags', () => db.getAllFileTags(database));
 
-  ipcMain.handle('create-group', async (_event, { name, filePaths }) => {
-    const ids = [];
-    for (const p of filePaths) ids.push((await ensureTracked(database, p)).id);
-    return db.createGroup(database, name, ids);
-  });
+  const trackAll = async (filePaths) =>
+    (await mapLimit(filePaths, MAX_TRACKING, (p) => ensureTracked(database, p))).map((row) => row.id);
+
+  ipcMain.handle('create-group', async (_event, { name, filePaths }) =>
+    db.createGroup(database, name, await trackAll(filePaths)));
 
   ipcMain.handle('delete-group', (_event, groupId) => db.deleteGroup(database, groupId));
 
   ipcMain.handle('add-to-group', async (_event, { groupId, filePaths }) => {
-    const ids = [];
-    for (const p of filePaths) ids.push((await ensureTracked(database, p)).id);
-    db.addGroupMembers(database, groupId, ids);
+    db.addGroupMembers(database, groupId, await trackAll(filePaths));
   });
 
   ipcMain.handle('remove-from-group', (_event, { groupId, filePaths }) => {

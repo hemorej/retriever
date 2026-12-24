@@ -1439,45 +1439,44 @@
       function selectAll() { state.selection = [...navOrder.value]; }
 
       // ---------- tags ----------
-      async function applyTagToSelection(name) {
-        const targets = state.selection.length ? state.selection : [];
-        for (const p of targets) {
-          const f = state.files.get(p);
-          if (!f) continue;
-          const prevTags = [...f.tags];
-          const res = await window.retriever.tagFile(p, name);
-          f.tags = res.tags;
-          persistedTags[p] = [...res.tags];
-          state.undoStack.push({ type: 'tags', path: p, prevTags });
-        }
+      // Changes run in order, each seeing the tags the last one left, however
+      // long the files take to read. `choose` gets the selection as [path, file]
+      // pairs and returns { paths, action, name } for main's 'tag-files'.
+      let tagWork = Promise.resolve();
+      function changeTags(choose) {
+        const selected = [...state.selection];
+        tagWork = tagWork.then(async () => {
+          const { paths, action, name } = choose(selected.map((p) => [p, state.files.get(p)]).filter(([, f]) => f));
+          if (!paths.length) return;
+          if (action === 'set' && paths.length > 50) toast(`Tagging ${paths.length} files…`, 'notice');
+          const files = new Map(paths.map((p) => [p, state.files.get(p)]));
+          const { done, failed } = await window.retriever.tagFiles(paths, action, name);
+          for (const { filePath: p, tags } of done) {
+            const f = files.get(p);
+            state.undoStack.push({ type: 'tags', path: p, prevTags: [...f.tags] });
+            f.tags = tags;
+            if (tags.length) persistedTags[p] = [...tags]; else delete persistedTags[p];
+          }
+          if (failed.length) toast(`Couldn’t tag ${failed.length} file${failed.length === 1 ? '' : 's'}: ${failed[0].error}`, 'error');
+        }).catch((e) => toast(e.message, 'error'));
+        return tagWork;
+      }
+      const pathsOf = (files) => files.map(([p]) => p);
+      function applyTagToSelection(name) {
+        return changeTags((files) => ({ paths: pathsOf(files), action: 'set', name }));
       }
       // Keyboard toggle: if every selected file already has the tag, remove it
       // from all of them; otherwise add it to the ones missing it.
-      async function toggleTagOnSelection(name) {
-        const files = state.selection.map((p) => [p, state.files.get(p)]).filter(([, f]) => f);
-        if (!files.length) return;
-        const removing = files.every(([, f]) => f.tags.includes(name));
-        for (const [p, f] of files) {
-          if (!removing && f.tags.includes(name)) continue;
-          const prevTags = [...f.tags];
-          const res = removing
-            ? await window.retriever.untagFile(p, name)
-            : await window.retriever.tagFile(p, name);
-          f.tags = res.tags;
-          if (res.tags.length) persistedTags[p] = [...res.tags]; else delete persistedTags[p];
-          state.undoStack.push({ type: 'tags', path: p, prevTags });
-        }
+      function toggleTagOnSelection(name) {
+        return changeTags((files) => {
+          const untagged = files.filter(([, f]) => !f.tags.includes(name));
+          return untagged.length
+            ? { paths: pathsOf(untagged), action: 'set', name }
+            : { paths: pathsOf(files), action: 'remove', name };
+        });
       }
-      async function clearTagsForSelection() {
-        for (const p of state.selection) {
-          const f = state.files.get(p);
-          if (!f) continue;
-          const prevTags = [...f.tags];
-          await window.retriever.clearTags(p);
-          f.tags = [];
-          delete persistedTags[p];
-          state.undoStack.push({ type: 'tags', path: p, prevTags });
-        }
+      function clearTagsForSelection() {
+        return changeTags((files) => ({ paths: pathsOf(files), action: 'clear' }));
       }
       function pickFromTagMenu(name) {
         state.tagMenu.open = false;
@@ -1562,6 +1561,7 @@
         const members = [...state.selection];
         const key = members[0];
         const name = stripExt(key) + '_seq';
+        if (members.length > 50) toast(`Grouping ${members.length} files…`, 'notice');
         try {
           const id = await window.retriever.createGroup(name, members);
           state.groups.push({ id, name, memberPaths: members, keyPath: key });

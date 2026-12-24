@@ -19,7 +19,7 @@ contextBridge.exposeInMainWorld('retriever', {
   getLostFiles: () => ipcRenderer.invoke('get-lost-files'),
   getFileInfo: (filePath) => ipcRenderer.invoke('get-file-info', filePath),
   getDimensions: (filePaths) => ipcRenderer.invoke('get-dimensions', filePaths),
-  untagFile: (filePath, tagName) => ipcRenderer.invoke('untag-file', { filePath, tagName }),
+  tagFiles: (filePaths, action, tagName) => ipcRenderer.invoke('tag-files', { filePaths, action, tagName }),
   clearTags: (filePath) => ipcRenderer.invoke('clear-tags', filePath),
   revealInFinder: (filePath) => ipcRenderer.invoke('reveal-in-finder', filePath),
   openPrivacySettings: () => ipcRenderer.invoke('open-privacy-settings'),
