@@ -135,13 +135,15 @@ async function reportNoteCopies(noteId, candidates) {
   }
 }
 
-function startWatching(rootDir) {
+// `watchId` comes back on every event of this watch, so that the renderer can
+// tell them from late ones of the folder it was showing before.
+function startWatching(rootDir, watchId) {
   if (watcher) watcher.close();
   watchedRoot = rootDir;
   watcher = createWatcher({
     rootDir,
     database,
-    onEvent: sendFsEvent,
+    onEvent: (event) => sendFsEvent({ ...event, watchId }),
   });
 }
 
@@ -277,15 +279,10 @@ app.whenReady().then(() => {
       properties: ['openDirectory'],
     });
     if (result.canceled || result.filePaths.length === 0) return null;
-    const rootDir = result.filePaths[0];
-    startWatching(rootDir);
-    return rootDir;
+    return result.filePaths[0];
   });
 
-  ipcMain.handle('watch-folder', (_event, rootDir) => {
-    startWatching(rootDir);
-    return rootDir;
-  });
+  ipcMain.handle('watch-folder', (_event, { rootDir, watchId }) => startWatching(rootDir, watchId));
 
   ipcMain.handle('tag-file', async (_event, { filePath, tagName }) => {
     const row = await ensureTracked(database, filePath);

@@ -722,7 +722,7 @@
         toastMessage: '',
         toastKind: 'success',
         undoStack: [],
-        now: Date.now(),
+        newPaths: reactive(new Set()), // files that just appeared, for the "new" ring
         hasIndexedOnce: false,
       });
 
@@ -733,8 +733,6 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => { state.toastMessage = ''; }, 2600);
       }
-
-      setInterval(() => { state.now = Date.now(); }, 1000);
 
       const activeTab = computed(() => state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0]);
       const watchingCount = computed(() => state.tabs.filter((t) => t.watching).length);
@@ -754,15 +752,26 @@
       // tick instead of one Vue update per file.
       let eventQueue = [];
       let flushScheduled = false;
+      let watchId = null; // of the current watch; events of any other are stale
+      let scanning = false; // from the start of a watch until its 'ready', seeded or not
       const pendingRenames = new Map(); // old path -> new path, for renames we initiated
       function queueFsEvent(evt) {
+        if (evt.watchId && evt.watchId !== watchId) return;
         eventQueue.push(evt);
         if (!flushScheduled) {
           flushScheduled = true;
           // The initial scan emits thousands of events and every flush
           // re-derives the whole grid, so batch coarser while indexing.
-          setTimeout(flushFsEvents, state.indexing.active ? 300 : 50);
+          setTimeout(flushFsEvents, scanning ? 300 : 50);
         }
+      }
+      // Drops whatever the previous watch still had queued and points the single
+      // watcher in main at rootDir.
+      function startWatch(rootDir) {
+        eventQueue = [];
+        scanning = true;
+        watchId = uid('watch');
+        return window.retriever.watchFolder(rootDir, watchId);
       }
       function flushFsEvents() {
         flushScheduled = false;
@@ -770,9 +779,14 @@
         eventQueue = [];
         const counts = { added: 0, removed: 0, lost: 0, moved: 0 };
         let errored = false;
+        const fresh = [];
         for (const evt of batch) {
           if (evt.type === 'error') errored = true;
-          applyFsEvent(evt, counts);
+          applyFsEvent(evt, counts, fresh);
+        }
+        if (fresh.length) {
+          for (const p of fresh) state.newPaths.add(p);
+          setTimeout(() => { for (const p of fresh) state.newPaths.delete(p); }, 3000);
         }
         if (errored) return; // error event already set the receipt directly
         const parts = [];
@@ -790,10 +804,6 @@
           state.receipt.amber = false;
         }
       }
-      function isNew(f) {
-        return state.hasIndexedOnce && f.addedAt && (state.now - f.addedAt) < 3000;
-      }
-
       // ---------- per-root snapshot cache (instant repaint on tab switch) ----------
       // Kept outside `state` deliberately, so activateTab()'s clear doesn't
       // wipe it — a lightweight {path,size,mtimeMs} listing per watched root,
@@ -949,7 +959,8 @@
         };
       }
 
-      function applyFsEvent(evt, counts) {
+      // `fresh` collects files that appeared live, as opposed to in a scan.
+      function applyFsEvent(evt, counts, fresh) {
         if (evt.type === 'added') {
           if (!isImagePath(evt.filePath)) return;
           const already = state.files.get(evt.filePath);
@@ -971,6 +982,7 @@
             info: null, dims: null, size: evt.size, mtimeMs: evt.mtimeMs,
           });
           setFileNote(evt.filePath, evt.noteId, evt.note);
+          if (!scanning) fresh.push(evt.filePath);
           counts.added += 1;
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
@@ -995,6 +1007,7 @@
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
+          if (!prev && !scanning) fresh.push(evt.filePath);
           const meta = prev || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
           noteDeparture(evt.from, evt.filePath);
           if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
@@ -1023,6 +1036,7 @@
           if (i !== -1) state.selection[i] = evt.filePath;
           counts.moved += 1;
         } else if (evt.type === 'ready') {
+          scanning = false;
           state.indexing.active = false;
           state.hasIndexedOnce = true;
           applyPersistedTags(); // catch files that landed before hydrateTags resolved
@@ -1049,7 +1063,7 @@
       });
 
       async function beginWatch(rootDir) {
-        eventQueue = [];
+        const watching = startWatch(rootDir);
         seededPaths = null;
         confirmedPaths = null;
         state.files.clear();
@@ -1072,6 +1086,7 @@
         tab.label = basename(rootDir) || rootDir;
         tab.sheet = defaultSheet();
         selectFolder(rootDir);
+        await watching;
         hydrateTags();
         hydrateGroups();
       }
@@ -1091,12 +1106,10 @@
           selectFolder(parent);
           return;
         }
-        await window.retriever.watchFolder(parent);
         await beginWatch(parent);
       }
       async function useDefaultFolder() {
         const dir = (state.homeDir || await window.retriever.getHomeDir()) + '/Pictures';
-        await window.retriever.watchFolder(dir);
         await beginWatch(dir);
       }
 
@@ -1798,7 +1811,6 @@
       }
       async function openFolderInNewTab(dir) {
         addTab();
-        await window.retriever.watchFolder(dir);
         await beginWatch(dir);
       }
       function handleFolderContextAction(action) {
@@ -2010,7 +2022,7 @@
       // re-attached the watcher, so an inactive tab just showed an empty,
       // non-watching grid until re-navigated.
       async function activateTab(tab) {
-        eventQueue = [];
+        const watching = startWatch(tab.rootDir);
         state.files.clear();
         state.groups = [];
         state.expandedGroups.clear();
@@ -2050,8 +2062,9 @@
           confirmedPaths = null;
         }
 
-        await window.retriever.watchFolder(tab.rootDir);
+        // Before the await: it acts on the active tab, which may change by then.
         selectFolder(tab.folderFilter || tab.rootDir);
+        await watching;
         hydrateTags();
         hydrateGroups();
       }
@@ -2590,7 +2603,7 @@
         TAGS, tagMeta, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
         groupMembership, groupById, allFiles, tagCounts, typeCounts, visibleFiles, sortedFiles,
-        gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState, isNew,
+        gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
         compareMode, compareGridDims, comparableSelectionCount, openCompareView, exitCompareToSingle,
         sheetSourceFiles, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
         switchToSheet, switchToBrowse, toggleSheetView, toggleSheetSelect, selectAllSheetSource,
@@ -2809,7 +2822,7 @@
               <div class="tile-grid" :style="{ '--row-h': gridRowHeight + 'px', gridTemplateRows: gridRowTemplate }">
                 <template v-for="(entry, i) in renderedEntries" :key="entry.type === 'group' ? entry.group.id : entry.file.path">
 
-                  <div v-if="entry.type === 'file'" class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.file.path)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.file.path), new: isNew(entry.file) }"
+                  <div v-if="entry.type === 'file'" class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.file.path)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.file.path), new: state.newPaths.has(entry.file.path) }"
                        @click="onTileClick($event, entry.file.path)" @dblclick="openViewer(entry.file.path)"
                        @contextmenu="openFileContextMenu($event, entry.file.path)">
                     <div class="tile-thumb">
@@ -2820,7 +2833,7 @@
                       <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
                     </div>
                     <div v-else class="tile-name">
-                      <span v-if="isNew(entry.file)" class="new-flag">new</span>
+                      <span v-if="state.newPaths.has(entry.file.path)" class="new-flag">new</span>
                       <span v-else-if="entry.file.tags[0]" class="swatch" :style="{ background: tagMeta(entry.file.tags[0]).var }"></span>
                       <span class="fname">{{ entry.file.name }}</span>
                     </div>

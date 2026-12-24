@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('retriever', {
   getHomeDir: () => ipcRenderer.invoke('get-home-dir'),
   chooseFolder: () => ipcRenderer.invoke('choose-folder'),
-  watchFolder: (dir) => ipcRenderer.invoke('watch-folder', dir),
+  watchFolder: (rootDir, watchId) => ipcRenderer.invoke('watch-folder', { rootDir, watchId }),
   tagFile: (filePath, tagName) => ipcRenderer.invoke('tag-file', { filePath, tagName }),
   getTags: (filePath) => ipcRenderer.invoke('get-tags', filePath),
   getAllTags: () => ipcRenderer.invoke('get-all-tags'),
