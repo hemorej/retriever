@@ -241,12 +241,18 @@ function deleteGroup(db, groupId) {
   db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
 }
 
-// Appends files after the group's current last position; files already in
-// the group are ignored.
-function addGroupMembers(db, groupId, fileIds) {
-  let pos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM group_members WHERE group_id = ?').get(groupId).n;
-  const ins = db.prepare('INSERT OR IGNORE INTO group_members (group_id, file_id, position) VALUES (?, ?, ?)');
-  for (const fid of fileIds) pos += ins.run(groupId, fid, pos).changes;
+// Appends the members of the groups in mergeIds (which are then deleted) and
+// fileIds after the group's current last position; files already in the group
+// are ignored. Merging by row keeps members that are currently lost.
+function addGroupMembers(db, groupId, fileIds, mergeIds = []) {
+  const membersOf = db.prepare('SELECT file_id AS id FROM group_members WHERE group_id = ? ORDER BY position');
+  db.transaction(() => {
+    const merged = mergeIds.flatMap((gid) => membersOf.all(gid).map((m) => m.id));
+    let pos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM group_members WHERE group_id = ?').get(groupId).n;
+    const ins = db.prepare('INSERT OR IGNORE INTO group_members (group_id, file_id, position) VALUES (?, ?, ?)');
+    for (const fid of [...merged, ...fileIds]) pos += ins.run(groupId, fid, pos).changes;
+    for (const gid of mergeIds) deleteGroup(db, gid);
+  })();
 }
 
 function removeGroupMembers(db, groupId, fileIds) {
