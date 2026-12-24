@@ -1285,14 +1285,13 @@
         return { rows, cols, cs, rs, total: col > 0 ? row + 1 : row };
       });
       const gridTotalRows = computed(() => gridLayout.value.total);
-      // Sorted rows that carry the group-box bonus (the row each expanded group starts on).
-      const boxRows = computed(() => {
+      // Sorted rows that carry the group-box bonus (the row each expanded group
+      // starts on), each listed once even when several groups share it.
+      const boxRowSet = computed(() => {
         const { rows } = gridLayout.value;
-        const out = [];
-        gridEntries.value.forEach((e, i) => { if (e.expanded) out.push(rows[i]); });
-        return out;
+        return new Set(rows.filter((_, i) => gridEntries.value[i].expanded));
       });
-      const boxRowSet = computed(() => new Set(boxRows.value));
+      const boxRows = computed(() => [...boxRowSet.value]);
       const gridRowTemplate = computed(() => {
         const h = gridRowHeight.value, parts = [];
         let prev = 0;
