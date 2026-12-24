@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('retriever', {
   setNote: (filePath, body, knownId, candidates) => ipcRenderer.invoke('set-note', { filePath, body, knownId, candidates }),
   getLostFiles: () => ipcRenderer.invoke('get-lost-files'),
   getFileInfo: (filePath) => ipcRenderer.invoke('get-file-info', filePath),
+  getDimensions: (filePaths) => ipcRenderer.invoke('get-dimensions', filePaths),
   untagFile: (filePath, tagName) => ipcRenderer.invoke('untag-file', { filePath, tagName }),
   clearTags: (filePath) => ipcRenderer.invoke('clear-tags', filePath),
   revealInFinder: (filePath) => ipcRenderer.invoke('reveal-in-finder', filePath),

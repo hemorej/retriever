@@ -457,24 +457,31 @@
       return {
         literal: 'renamed', postfix: '', startAt: 1, digits: 3, separator: '_', caseMode: 'lower',
         useCounter: true, useCaptureDate: false, useDimensions: false, useOriginalName: false, useFolder: false,
+        loadingDims: false,
       };
     },
-    mounted() {
-      // Capture date and dimensions are lazily fetched (same as the info strip /
-      // viewer do) so the preview table can show real values, not placeholders.
-      for (const f of this.files) {
-        if (!f.info) window.retriever.getFileInfo(f.path).then((info) => { if (info) f.info = info; });
-        if (!f.dims) {
-          const img = new Image();
-          img.onload = () => { f.dims = { w: img.naturalWidth, h: img.naturalHeight }; };
-          img.src = fileUrl(f.path);
+    watch: {
+      // Read only once they're part of the pattern.
+      async useDimensions(on) {
+        const files = this.files.filter((f) => !f.dims);
+        if (!on || !files.length || this.loadingDims) return;
+        this.loadingDims = true;
+        try {
+          const dims = await window.retriever.getDimensions(files.map((f) => f.path));
+          files.forEach((f, i) => { if (dims[i]) f.dims = dims[i]; });
+        } finally {
+          this.loadingDims = false;
         }
-      }
+      },
     },
     methods: {
+      rename() {
+        if (this.useDimensions && this.loadingDims) return; // names still hold placeholders
+        this.$emit('rename', this.previews);
+      },
       captureDateStr(f) {
-        if (!f.info || !f.info.mtimeMs) return '….-..-..';
-        const d = new Date(f.info.mtimeMs);
+        if (!f.mtimeMs) return '….-..-..';
+        const d = new Date(f.mtimeMs);
         const pad = (n) => String(n).padStart(2, '0');
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
       },
@@ -561,7 +568,7 @@
             <span class="note">Renames on disk. Undo with ⌘Z.</span>
             <div class="actions">
               <div class="btn ghost" @click="$emit('close')">Cancel</div>
-              <div class="btn accent" @click="$emit('rename', previews)">Rename {{ files.length }}</div>
+              <div class="btn accent" @click="rename">Rename {{ files.length }}</div>
             </div>
           </div>
         </div>
@@ -2052,14 +2059,24 @@
       });
 
       // ---------- file info (lazy) ----------
-      async function ensureFileInfo(f) {
-        if (!f || f.info || f.lost) return;
-        f.info = await window.retriever.getFileInfo(f.path) || {};
-      }
+      // Fetches what the info strip shows about the active file, again whenever
+      // the file changed (which clears info and dims).
+      watch(() => {
+        const f = activeFile.value;
+        return f && !f.lost && (!f.info || !f.dims) ? `${f.path}:${f.mtimeMs}` : null;
+      }, async (key) => {
+        if (!key) return;
+        const f = activeFile.value;
+        const { path: p, mtimeMs } = f;
+        const [info, [dims]] = await Promise.all([window.retriever.getFileInfo(p), window.retriever.getDimensions([p])]);
+        if (f.path !== p || f.mtimeMs !== mtimeMs) return; // outdated
+        if (!f.info) f.info = info || {};
+        if (!f.dims && dims) f.dims = dims;
+      });
+      // Fallback for a header that couldn't be read. A TIFF's preview is scaled
+      // down, so its size would be wrong.
       function onImageLoad(f, e) {
-        if (!f) return;
-        if (!f.dims) f.dims = { w: e.target.naturalWidth, h: e.target.naturalHeight };
-        ensureFileInfo(f);
+        if (f && !f.dims && !isTiffPath(f.path)) f.dims = { w: e.target.naturalWidth, h: e.target.naturalHeight };
       }
 
       // ---------- tabs ----------
@@ -2737,7 +2754,7 @@
         moveOrCopySelection, stripMetadataForSelection, openSelectionInEditor, commitOpenInEditor,
         openFileContextMenu, handleContextAction, confirmFileDelete, commitFileDelete,
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
-        openViewer, backToGrid, stepViewer, ensureFileInfo,
+        openViewer, backToGrid, stepViewer,
         selectTab, addTab, closeTab, folderTree, selectFolder, subfolderEntries, loadSubfolders, otherFilesNote, previewSrc, gridThumbSrc,
         noteOf, canNote, showNoteField, saveNote, closeNote, commitNoteClear, onThumbLoad, noteDotStyle,
         undo, onSliderPointerDown, onSheetSliderPointerDown, toast, onImageLoad,
@@ -2871,7 +2888,7 @@
                 <div class="state-body tight">
                   <div class="mini-grid">
                     <div class="mini-cell" v-for="i in 4" :key="i">
-                      <img v-if="allFiles[i-1]" :src="fileUrl(allFiles[i-1].path)" />
+                      <img v-if="allFiles[i-1]" :src="gridThumbSrc(allFiles[i-1].path)" />
                     </div>
                   </div>
                   <div class="progress-row">
@@ -3026,7 +3043,7 @@
 
         <!-- info strip -->
         <div class="info-strip" v-if="activeFile">
-          <div class="info-thumb"><img :src="previewSrc(activeFile.path)" @load="onImageLoad(activeFile, $event)" /></div>
+          <div class="info-thumb"><img :src="gridThumbSrc(activeFile.path)" /></div>
           <div class="info-main">
             <div class="info-head">
               <span class="info-name">{{ activeFile.name }}</span>

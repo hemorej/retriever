@@ -15,6 +15,7 @@ const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
 const { hashFile, statAsync, missingPaths } = require('./hash');
 const { mapLimit } = require('./limit');
+const { readDimensions } = require('./dimensions');
 const thumbnails = require('./thumbnails');
 const PDFDocument = require('pdfkit');
 
@@ -357,6 +358,9 @@ app.whenReady().then(() => {
       return null;
     }
   });
+
+  // Displayed size of each image as { w, h } (null if unknown), in order.
+  ipcMain.handle('get-dimensions', (_event, filePaths) => mapLimit(filePaths, 8, readDimensions));
 
   ipcMain.handle('clear-tags', (_event, filePath) => {
     const row = db.getByPath(database, filePath);
