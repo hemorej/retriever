@@ -2632,8 +2632,10 @@
           if (state.tabs[idx]) selectTab(state.tabs[idx].id);
           return;
         }
-        if (!e.metaKey && ['1', '2', '3', '4'].includes(e.key)) { toggleTagOnSelection(TAG_BY_KEY[e.key]); return; }
-        if (!e.metaKey && e.key === '0') { clearTagsForSelection(); return; }
+        // preventDefault keeps the Tag menu's accelerator from handling the same
+        // press, which would toggle the tag straight back off.
+        if (!e.metaKey && ['1', '2', '3', '4'].includes(e.key)) { e.preventDefault(); toggleTagOnSelection(TAG_BY_KEY[e.key]); return; }
+        if (!e.metaKey && e.key === '0') { e.preventDefault(); clearTagsForSelection(); return; }
         // [ and ] are handled by the File menu accelerators (see
         // handleMenuAction). On macOS those bare-key accelerators fire even
         // with registerAccelerator:false, so handling them here too rotated
