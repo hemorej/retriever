@@ -151,7 +151,8 @@ function startWatching(rootDir, watchId) {
 // ---- application menu ----
 // The File menu mirrors the grid/viewer toolbar. The renderer owns the
 // selection state, so it pushes a small `menuState` snapshot here
-// ('set-menu-state') and we rebuild the menu with matching enabled flags;
+// ('set-menu-state', counts capped at what matters here) and we rebuild the
+// menu with matching enabled flags;
 // clicks go back as a 'menu-action' IPC message. Items show their shortcut
 // via registerAccelerator:false — the renderer's own keydown handler stays
 // the single place shortcuts are actually handled.
@@ -270,6 +271,7 @@ app.whenReady().then(() => {
   createWindow();
 
   ipcMain.on('set-menu-state', (_event, next) => {
+    if (Object.keys(next).every((k) => next[k] === menuState[k])) return;
     menuState = { ...menuState, ...next };
     if (process.platform === 'darwin') buildAppMenu();
   });

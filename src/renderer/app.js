@@ -1142,11 +1142,39 @@
         return c;
       });
 
-      const visibleFiles = computed(() => {
-        let list = folderFiles.value; // same folder scoping, already computed once
-        if (state.search.trim()) {
-          const q = state.search.trim().toLowerCase();
-          list = list.filter((f) => f.name.toLowerCase().includes(q));
+      // One shared Collator: String.prototype.localeCompare builds locale
+      // machinery per call, which dominates sorting tens of thousands of names.
+      const nameCollator = new Intl.Collator();
+      // The folder's files in order, before filtering, so that typing a search
+      // never sorts. Keys are read once per file: comparing through Vue's proxies
+      // costs more than the comparison itself.
+      const sortedFolderFiles = computed(() => {
+        const byName = state.sortMode === 'name';
+        const dir = state.sortDir === 'asc' ? 1 : -1;
+        const keyed = folderFiles.value.map((file) => ({ file, key: byName ? file.name : file.mtimeMs }));
+        keyed.sort(byName
+          ? (a, b) => nameCollator.compare(a.key, b.key) * dir
+          : (a, b) => (a.key - b.key) * dir);
+        return keyed.map((k) => k.file);
+      });
+      const lowerNames = computed(() => sortedFolderFiles.value.map((f) => f.name.toLowerCase()));
+
+      // What the grid is filtered by; follows the search box once typing pauses.
+      const searchQuery = ref('');
+      let searchTimer = null;
+      watch(() => state.search, (text) => {
+        const q = text.trim().toLowerCase();
+        clearTimeout(searchTimer);
+        if (!q) searchQuery.value = '';
+        else searchTimer = setTimeout(() => { searchQuery.value = q; }, 120);
+      });
+
+      const sortedFiles = computed(() => {
+        let list = sortedFolderFiles.value;
+        if (searchQuery.value) {
+          const q = searchQuery.value;
+          const names = lowerNames.value;
+          list = list.filter((_, i) => names[i].includes(q));
         }
         if (state.filters.types.size) list = list.filter((f) => state.filters.types.has(extname(f.path)));
         if (state.filters.tags.size) {
@@ -1156,17 +1184,6 @@
         }
         if (state.filters.untaggedOnly) list = list.filter((f) => f.tags.length === 0);
         if (state.filters.groupedOnly) list = list.filter((f) => groupMembership.value.has(f.path));
-        return list;
-      });
-
-      // One shared Collator: String.prototype.localeCompare builds locale
-      // machinery per call, which dominates sorting tens of thousands of names.
-      const nameCollator = new Intl.Collator();
-      const sortedFiles = computed(() => {
-        const list = [...visibleFiles.value];
-        const dir = state.sortDir === 'asc' ? 1 : -1;
-        if (state.sortMode === 'name') list.sort((a, b) => nameCollator.compare(a.name, b.name) * dir);
-        else list.sort((a, b) => (a.mtimeMs - b.mtimeMs) * dir);
         return list;
       });
 
@@ -2481,17 +2498,19 @@
 
       onMounted(() => {
         stopMenuActions = window.retriever.onMenuAction(handleMenuAction);
+        // Watched as a string, with counts capped where the menu stops caring,
+        // so that main only rebuilds the menu when an item would change.
         watch(
-          () => ({
+          () => JSON.stringify({
             viewMode: state.viewMode,
             hasFolder: !!activeTab.value.rootDir,
-            selection: state.selection.length,
-            comparable: comparableSelectionCount.value,
+            selection: Math.min(state.selection.length, 2),
+            comparable: Math.min(comparableSelectionCount.value, 2),
             compare: compareMode.value,
-            groups: gridEntries.value.filter((e) => e.type === 'group').length,
+            groups: gridEntries.value.some((e) => e.type === 'group') ? 1 : 0,
           }),
-          (menuState) => window.retriever.setMenuState(menuState),
-          { immediate: true, deep: true },
+          (menuState) => window.retriever.setMenuState(JSON.parse(menuState)),
+          { immediate: true },
         );
         window.addEventListener('keydown', onKeydown);
         window.addEventListener('keyup', onKeyup);
@@ -2602,7 +2621,7 @@
         state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate, fmtElapsed,
         TAGS, tagMeta, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
-        groupMembership, groupById, allFiles, tagCounts, typeCounts, visibleFiles, sortedFiles,
+        groupMembership, groupById, allFiles, tagCounts, typeCounts, sortedFiles,
         gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
         compareMode, compareGridDims, comparableSelectionCount, openCompareView, exitCompareToSingle,
         sheetSourceFiles, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
