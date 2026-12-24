@@ -50,6 +50,14 @@ const MAX_CONCURRENT_HASHES = 4;
 // never hold up the hashes that 'ready' waits for.
 const MAX_CONCURRENT_NOTE_HASHES = 2;
 
+// Whether filePath is on an external drive or network share that isn't mounted.
+// Its files aren't gone, so they must keep their paths: marking them lost means
+// hashing every one of them again when the drive returns.
+function isUnmounted(filePath) {
+  const mount = /^\/Volumes\/[^/]+/.exec(filePath);
+  return !!mount && !fs.existsSync(mount[0]);
+}
+
 function createWatcher({ rootDir, database, onEvent: emit }) {
   // Once closed (tab switch / rescan), in-flight async handlers must not leak
   // events from the old root into the new one.
@@ -154,10 +162,11 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   // Tracked rows under rootDir whose file is gone but whose unlink we never
   // saw (missed/coalesced fs event): mark them lost so they stop shadowing.
   async function reconcileMissing() {
+    if (isUnmounted(rootDir)) return;
     const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
     const rows = db.getTrackedUnder(database, prefix);
     const missing = await missingPaths(rows.map((row) => row.path));
-    if (closed) return;
+    if (closed || isUnmounted(rootDir)) return;
     for (const filePath of missing) {
       const row = db.getByPath(database, filePath);
       if (!row || fs.existsSync(filePath)) continue; // moved on, or back again, while we were checking
@@ -248,7 +257,9 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     // Delayed so that an editor's delete-and-rewrite save keeps its note.
     setTimeout(() => notes.forgetIfDeleted(database, rootDir, filePath), 5000);
     const row = db.getByPath(database, filePath);
-    if (row) {
+    if (row && isUnmounted(filePath)) {
+      onEvent({ type: 'lost', filePath, fileId: row.id }); // unavailable, but still tracked here
+    } else if (row) {
       lastKnownPath.set(row.id, filePath);
       db.markLost(database, filePath);
       onEvent({ type: 'lost', filePath, fileId: row.id });
