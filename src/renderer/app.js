@@ -3136,6 +3136,7 @@
                      <span @click="ungroup(entry.group.id)">ungroup</span>
                    </div>
                    <div class="group-band">
+                    <span class="group-count">{{ entry.group.memberPaths.length }} images</span>
                     <div class="tile-grid" :style="{ '--row-h': 'auto', '--cols': Math.min(entry.members.length, 6) }">
                       <div v-for="p in entry.members" :key="p" class="tile" draggable="true" @dragstart="onTileDragStart($event, p)"
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">

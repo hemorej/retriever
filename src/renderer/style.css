@@ -274,8 +274,11 @@ body {
 .tile-group-name { font-size: 10.5px; color: var(--text-muted); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .group-wrap { display: flex; flex-direction: column; gap: 4px; min-height: 0; min-width: 0; }
-.group-band { flex: 1; min-height: 0; min-width: 0; box-sizing: border-box; border: 1px solid rgba(230, 180, 34, .34); background: rgba(230, 180, 34, .06); border-radius: 8px; padding: 9px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
+.group-band { position: relative; flex: 1; min-height: 0; min-width: 0; box-sizing: border-box; border: 1px solid rgba(230, 180, 34, .34); background: rgba(230, 180, 34, .06); border-radius: 8px; padding: 9px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
 .group-band .tile-thumb { border-color: #332a12; }
+.group-count { position: absolute; right: 12px; bottom: 8px; font-size: 10px; font-family: var(--font-mono); color: var(--text-muted-2); pointer-events: none; }
+/* Keeps a long filename in the bottom-right tile clear of the count. */
+.group-band .tile:last-child .tile-name { padding-right: 64px; }
 
 .context-menu {
   position: fixed; width: 224px; background: rgba(32, 32, 34, .97); border: 1px solid var(--border-control-strong);
