@@ -14,6 +14,7 @@ const { createWatcher, ensureTracked } = require('./watcher');
 const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
 const { hashFile, statAsync } = require('./hash');
+const { mapLimit } = require('./limit');
 const thumbnails = require('./thumbnails');
 const PDFDocument = require('pdfkit');
 
@@ -483,22 +484,25 @@ app.whenReady().then(() => {
 
   // Identity is the content hash, so after the app rewrites a file its tracked
   // row and its note must follow the new bytes, or tags, groups and notes come
-  // loose.
+  // loose. Resolves with the file's new mtime.
   async function rehash(filePath) {
+    let mtimeMs;
     try {
-      const { size, mtimeMs } = await statAsync(filePath);
+      let size;
+      ({ size, mtimeMs } = await statAsync(filePath));
       const row = db.getByPath(database, filePath);
       if (row) db.updateContent(database, row.id, await hashFile(filePath), size, mtimeMs);
       await notes.resolveNote(database, filePath, size, mtimeMs);
     } catch (err) {
       console.error('[rehash] failed for', filePath, err);
     }
+    return mtimeMs;
   }
 
   // Writes pending rotations to disk losslessly (see rotate-worker.js).
   ipcMain.handle('rotate-files', async (_event, items) => {
     const results = await rotateFiles(items);
-    for (const r of results) if (r.ok) await rehash(r.filePath);
+    await mapLimit(results.filter((r) => r.ok), 4, async (r) => { r.mtimeMs = await rehash(r.filePath); });
     return results;
   });
 

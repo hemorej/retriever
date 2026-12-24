@@ -38,6 +38,16 @@
     const h = Math.round(m / 60);
     return `${h} hour${h === 1 ? '' : 's'} ago`;
   }
+  // Runs the async fn over items, at most `max` at a time.
+  async function eachLimit(items, max, fn) {
+    const queue = [...items];
+    await Promise.all(Array.from({ length: Math.min(max, queue.length) }, async () => {
+      while (queue.length) await fn(queue.shift());
+    }));
+  }
+  function preloadImage(src) {
+    return new Promise((resolve) => { const img = new Image(); img.onload = img.onerror = resolve; img.src = src; });
+  }
   function isTypingTarget(el) {
     return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
@@ -1444,31 +1454,51 @@
       // files themselves — lossless, see main/rotate-worker.js. Fresh
       // thumbnails/previews are loaded *before* the CSS rotation is cleared so
       // the tile never flashes through a double-rotated state.
+      // One save at a time: until it finishes the rotations still look pending,
+      // and saving them again would rotate the files twice.
+      let savingRotations = false;
       async function saveRotationsToDisk() {
+        if (savingRotations) { toast('Still saving the last rotation…', 'notice'); return; }
         const items = [...state.selection]
           .filter((p) => state.rotations[p])
           .map((p) => ({ filePath: p, degrees: state.rotations[p] }));
         if (!items.length) { toast('No pending rotations to save — rotate with [ ] first.', 'notice'); return; }
-        let results;
-        try { results = await window.retriever.rotateFiles(items); } catch (e) { toast(e.message, 'error'); return; }
-        for (const r of results.filter((x) => x.ok)) {
-          const p = r.filePath;
-          state.fileRev[p] = (state.fileRev[p] || 0) + 1;
+        savingRotations = true;
+        try {
+          await writeRotations(items);
+        } catch (e) {
+          toast(e.message, 'error');
+        } finally {
+          savingRotations = false;
+        }
+      }
+      async function writeRotations(items) {
+        const degrees = new Map(items.map((i) => [i.filePath, i.degrees]));
+        const results = await window.retriever.rotateFiles(items);
+        const rotated = results.filter((x) => x.ok).map((x) => x.filePath);
+        await eachLimit(rotated, 8, async (p) => {
+          const rev = (state.fileRev[p] || 0) + 1;
+          let thumbUrl = '', preview;
           try {
             const thumb = await window.retriever.getThumbnail(p);
-            state.gridThumbs.set(p, thumb ? fileUrl(thumb) + '?r=' + state.fileRev[p] : '');
-            if (isTiffPath(p)) {
-              state.imagePreviews.set(p, await window.retriever.getImagePreview(p));
-            } else {
-              await new Promise((resolve) => { const img = new Image(); img.onload = img.onerror = resolve; img.src = previewSrc(p); });
+            if (thumb) { thumbUrl = fileUrl(thumb) + '?r=' + rev; await preloadImage(thumbUrl); }
+            // Only a picture on screen in the viewer needs its large version now.
+            if (state.viewMode === 'viewer' && (p === activePath.value || state.comparePaths.includes(p))) {
+              if (isTiffPath(p)) preview = await window.retriever.getImagePreview(p);
+              else await preloadImage(fileUrl(p) + '?r=' + rev);
             }
-          } catch { /* the watcher's change event will still refresh size/mtime */ }
+          } catch { /* shown again from disk on demand */ }
+          state.fileRev[p] = rev;
+          state.gridThumbs.set(p, thumbUrl);
+          if (preview) state.imagePreviews.set(p, preview); else state.imagePreviews.delete(p);
           const f = state.files.get(p);
           if (f) { f.dims = null; f.info = null; }
-          state.rotations[p] = 0;
-          // Rotation undo entries for this file no longer describe anything.
-          state.undoStack = state.undoStack.filter((a) => !(a.type === 'rotate' && a.path === p));
-        }
+          // Whatever was turned further while saving stays pending.
+          state.rotations[p] = ((state.rotations[p] || 0) - degrees.get(p) + 360) % 360;
+        });
+        // Rotation undo entries for these files no longer describe anything.
+        const saved = new Set(rotated);
+        state.undoStack = state.undoStack.filter((a) => !(a.type === 'rotate' && saved.has(a.path)));
         const failed = results.filter((x) => !x.ok);
         const done = results.length - failed.length;
         const tagged = results.filter((x) => x.ok && x.method === 'tag').length;
