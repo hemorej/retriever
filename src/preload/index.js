@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld('retriever', {
   getAllTags: () => ipcRenderer.invoke('get-all-tags'),
   createGroup: (name, filePaths) => ipcRenderer.invoke('create-group', { name, filePaths }),
   deleteGroup: (groupId) => ipcRenderer.invoke('delete-group', groupId),
-  addToGroup: (groupId, filePaths) => ipcRenderer.invoke('add-to-group', { groupId, filePaths }),
+  addToGroup: (groupId, filePaths, mergeIds) => ipcRenderer.invoke('add-to-group', { groupId, filePaths, mergeIds }),
   removeFromGroup: (groupId, filePaths) => ipcRenderer.invoke('remove-from-group', { groupId, filePaths }),
   getAllGroups: () => ipcRenderer.invoke('get-all-groups'),
   getAllNotes: () => ipcRenderer.invoke('get-all-notes'),

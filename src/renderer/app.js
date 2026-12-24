@@ -1602,6 +1602,12 @@
       // ---------- grouping ----------
       async function groupSelection() {
         if (state.selection.length < 2) { toast('Select two or more files to group them.', 'notice'); return; }
+        // A selection that touches a group extends it: a file is never put in a second one.
+        const gid = state.selection.map((p) => groupMembership.value.get(p)).find(Boolean);
+        if (gid) {
+          if (!addSelectionToGroup(gid)) toast('Those files are already grouped together.', 'notice');
+          return;
+        }
         const members = [...state.selection];
         const key = members[0];
         const name = stripExt(key) + '_seq';
@@ -1629,14 +1635,24 @@
         }
         saveSession();
       }
+      // Adds the selection to a group, merging in whole any other group it touches.
+      // Returns false when the group already holds everything selected.
       function addSelectionToGroup(gid) {
         const g = groupById.value.get(gid);
-        if (!g) return;
+        if (!g) return false;
+        const mergeIds = [...new Set(state.selection.map((p) => groupMembership.value.get(p)))]
+          .filter((id) => id && id !== gid);
         const members = new Set(g.memberPaths);
-        const added = state.selection.filter((p) => !members.has(p));
-        if (!added.length) return;
+        const added = [...new Set([...mergeIds.flatMap((id) => groupById.value.get(id).memberPaths), ...state.selection])]
+          .filter((p) => !members.has(p));
+        if (!added.length && !mergeIds.length) return false;
         g.memberPaths.push(...added);
-        window.retriever.addToGroup(gid, added).catch((e) => toast(e.message, 'error'));
+        state.groups = state.groups.filter((x) => !mergeIds.includes(x.id));
+        mergeIds.forEach(forgetExpansion);
+        // Files now inside a collapsed group have no tile of their own to stay selected.
+        if (!state.expandedGroups.has(gid)) selectSingle(g.keyPath);
+        window.retriever.addToGroup(gid, added, mergeIds).catch((e) => { toast(e.message, 'error'); reloadGroups(); });
+        return true;
       }
 
       function removeSelectionFromGroup(gid) {

@@ -339,8 +339,8 @@ app.whenReady().then(() => {
 
   ipcMain.handle('delete-group', (_event, groupId) => db.deleteGroup(database, groupId));
 
-  ipcMain.handle('add-to-group', async (_event, { groupId, filePaths }) => {
-    db.addGroupMembers(database, groupId, await trackAll(filePaths));
+  ipcMain.handle('add-to-group', async (_event, { groupId, filePaths, mergeIds }) => {
+    db.addGroupMembers(database, groupId, await trackAll(filePaths), mergeIds);
   });
 
   ipcMain.handle('remove-from-group', (_event, { groupId, filePaths }) => {
