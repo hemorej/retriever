@@ -2105,7 +2105,16 @@
       // snapshot (capped) so a cold relaunch can paint instantly too, via
       // the same seeding path activateTab() uses for a live tab switch.
       const SNAPSHOT_PERSIST_CAP = 5000;
+      // Called on nearly every navigation, often twice, so writes are batched.
+      let sessionTimer = null;
       function saveSession() {
+        clearTimeout(sessionTimer);
+        sessionTimer = setTimeout(writeSession, 250);
+      }
+      window.addEventListener('beforeunload', () => { if (sessionTimer) writeSession(); });
+      function writeSession() {
+        clearTimeout(sessionTimer);
+        sessionTimer = null;
         snapshotCurrentTab();
         const activeRoot = activeTab.value && activeTab.value.rootDir;
         window.retriever.saveSession({

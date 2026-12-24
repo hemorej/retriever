@@ -101,6 +101,29 @@ function queueNoteSave(save) {
   return result;
 }
 
+// Session saves are written one at a time, skipping to the newest, and swapped
+// into place so that session.json is never half-written.
+let nextSession = null;
+let sessionWrite = null;
+function saveSession(session) {
+  nextSession = session;
+  if (!sessionWrite) sessionWrite = writeSessions().finally(() => { sessionWrite = null; });
+  return sessionWrite;
+}
+async function writeSessions() {
+  while (nextSession) {
+    const json = JSON.stringify(nextSession);
+    nextSession = null;
+    try {
+      await fs.promises.writeFile(`${sessionPath}.tmp`, json);
+      await fs.promises.rename(`${sessionPath}.tmp`, sessionPath);
+    } catch (err) {
+      // Non-critical — worst case is losing tab restore on next launch.
+      console.error('[session] save failed', err);
+    }
+  }
+}
+
 // Tells the renderer which of `candidates` share a newly created note.
 async function reportNoteCopies(noteId, candidates) {
   for (const filePath of candidates) {
@@ -714,20 +737,15 @@ app.whenReady().then(() => {
       return null;
     }
   });
-  ipcMain.handle('save-session', async (_event, session) => {
-    try {
-      await fs.promises.writeFile(sessionPath, JSON.stringify(session));
-    } catch {
-      // Non-critical — worst case is losing tab restore on next launch.
-    }
-  });
+  ipcMain.handle('save-session', (_event, session) => saveSession(session));
 });
 
-// A note typed right up to ⌘Q is sent as the window closes; let it reach the db.
+// A note typed right up to ⌘Q is sent as the window closes, and so is the
+// session; let them reach the disk.
 app.on('will-quit', (event) => {
-  if (!pendingNoteSaves) return;
+  if (!pendingNoteSaves && !sessionWrite) return;
   event.preventDefault();
-  noteQueue.then(() => app.quit());
+  Promise.all([noteQueue, sessionWrite]).then(() => app.quit());
 });
 
 app.on('window-all-closed', () => {
