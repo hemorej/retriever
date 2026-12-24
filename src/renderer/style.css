@@ -274,8 +274,11 @@ body {
 .tile-group-name { font-size: 10.5px; color: var(--text-muted); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .group-wrap { display: flex; flex-direction: column; gap: 4px; min-height: 0; min-width: 0; }
-.group-band { flex: 1; min-height: 0; min-width: 0; box-sizing: border-box; border: 1px solid rgba(230, 180, 34, .34); background: rgba(230, 180, 34, .06); border-radius: 8px; padding: 9px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
+.group-band { position: relative; flex: 1; min-height: 0; min-width: 0; box-sizing: border-box; border: 1px solid rgba(230, 180, 34, .34); background: rgba(230, 180, 34, .06); border-radius: 8px; padding: 9px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
 .group-band .tile-thumb { border-color: #332a12; }
+.group-count { position: absolute; right: 12px; bottom: 8px; font-size: 10px; font-family: var(--font-mono); color: var(--text-muted-2); pointer-events: none; }
+/* Keeps a long filename in the bottom-right tile clear of the count. */
+.group-band .tile:last-child .tile-name { padding-right: 64px; }
 
 .context-menu {
   position: fixed; width: 224px; background: rgba(32, 32, 34, .97); border: 1px solid var(--border-control-strong);
@@ -336,9 +339,9 @@ body {
 .filmstrip-cell.comparing { box-shadow: 0 0 0 2px var(--accent-text); border-color: transparent; }
 
 .viewer-compare-grid { flex: 1; min-height: 0; box-sizing: border-box; display: grid; gap: 14px; padding: 22px; }
-.viewer-compare-cell { min-width: 0; min-height: 0; background: var(--bg-well); border-radius: 4px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; border: 1px solid var(--border-hairline); }
-.viewer-compare-cell:hover { border-color: var(--accent); }
-.viewer-compare-cell img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; }
+.viewer-compare-cell { min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }
+.viewer-compare-cell:hover img { border-color: var(--accent); }
+.viewer-compare-cell img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; box-sizing: border-box; border: 1px solid var(--border-hairline); }
 
 /* ---------- filter panel ---------- */
 .filter-panel {
