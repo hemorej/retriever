@@ -1764,7 +1764,26 @@
           }
           const r = await window.retriever[mode === 'move' ? 'moveFiles' : 'copyFiles'](paths, destDir, resolutions);
           const moved = r.done.length;
-          if (mode === 'move' && moved) state.selection = [];
+          if (mode === 'move' && moved) {
+            state.selection = [];
+            // Don't wait on the watcher: it can miss events, and a tagged file
+            // would linger as a "lost" tile although we know where it went.
+            flushFsEvents();
+            for (const p of r.sources) {
+              noteDeparture(p);
+              state.files.delete(p);
+            }
+            // Groups list members by path. Within the root the watcher's
+            // 'moved' event re-points them; outside it, drop them from view.
+            if (!(destDir + '/').startsWith(activeTab.value.rootDir + '/')) {
+              const gone = new Set(r.sources);
+              for (const g of state.groups) {
+                g.memberPaths = g.memberPaths.filter((p) => !gone.has(p));
+                if (gone.has(g.keyPath)) g.keyPath = g.memberPaths[0];
+              }
+              state.groups = state.groups.filter((g) => g.memberPaths.length);
+            }
+          }
           const verb = mode === 'move' ? 'moved' : 'copied';
           const notes = [];
           if (r.replaced) notes.push(`${r.replaced} replaced`);

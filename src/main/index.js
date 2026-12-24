@@ -459,7 +459,7 @@ app.whenReady().then(() => {
   // existing file to the Trash rather than overwriting, so it's recoverable.
   // One file failing doesn't abort the rest — failures are reported back.
   async function transferFiles(mode, filePaths, destDir, resolutions = {}) {
-    const result = { done: [], replaced: 0, renamed: 0, skipped: 0, failed: [] };
+    const result = { done: [], sources: [], replaced: 0, renamed: 0, skipped: 0, failed: [] };
     for (const filePath of filePaths) {
       const sameDir = path.dirname(filePath) === destDir;
       if (sameDir && mode === 'move') continue; // already there
@@ -488,6 +488,7 @@ app.whenReady().then(() => {
           notes.movePath(database, filePath, dest);
         }
         result.done.push(dest);
+        result.sources.push(filePath);
         if (replacing) result.replaced += 1;
         else if (dest !== target) result.renamed += 1;
       } catch (err) {
