@@ -8,7 +8,7 @@
 //
 // Only files whose size or path already relates to a note are ever hashed.
 const fs = require('fs');
-const { hashFile, statAsync } = require('./hash');
+const { hashFile, statAsync, missingPaths } = require('./hash');
 
 const statements = new WeakMap();
 function sql(db, text) {
@@ -146,13 +146,19 @@ function forgetIfDeleted(db, rootDir, filePath) {
   if (!fs.existsSync(filePath) && fs.existsSync(rootDir)) forgetPath(db, filePath);
 }
 
-// Forgets records under rootDir whose file disappeared while unwatched.
-function pruneMissing(db, rootDir) {
+// Forgets records under rootDir whose file disappeared while unwatched, with
+// the same exception for a disconnected drive.
+async function pruneMissing(db, rootDir) {
   const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
+  const paths = new Set();
   for (const table of PATH_TABLES) {
     const rows = sql(db, `SELECT path FROM ${table} WHERE substr(path, 1, length(@prefix)) = @prefix`).all({ prefix });
-    for (const { path } of rows) forgetIfDeleted(db, rootDir, path);
+    for (const { path } of rows) paths.add(path);
   }
+  const missing = await missingPaths([...paths]);
+  if (!missing.length || !fs.existsSync(rootDir)) return;
+  // Only paths that are still missing: one may have come back meanwhile.
+  for (const path of missing) if (!fs.existsSync(path)) forgetPath(db, path);
 }
 
 module.exports = { peekNote, resolveNote, setNote, getAllNotes, forgetPath, forgetIfDeleted, movePath, pruneMissing };

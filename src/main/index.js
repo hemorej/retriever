@@ -13,7 +13,7 @@ const notes = require('./notes');
 const { createWatcher, ensureTracked } = require('./watcher');
 const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
-const { hashFile, statAsync } = require('./hash');
+const { hashFile, statAsync, missingPaths } = require('./hash');
 const { mapLimit } = require('./limit');
 const thumbnails = require('./thumbnails');
 const PDFDocument = require('pdfkit');
@@ -425,8 +425,12 @@ app.whenReady().then(() => {
   // Which of these files would collide with something already in destDir.
   // A move onto a file's own folder is a no-op, not a conflict; a copy there
   // just makes a numbered duplicate (see transferFiles), so neither is listed.
-  ipcMain.handle('find-transfer-conflicts', (_event, { filePaths, destDir }) =>
-    filePaths.filter((p) => path.dirname(p) !== destDir && fs.existsSync(path.join(destDir, path.basename(p)))));
+  ipcMain.handle('find-transfer-conflicts', async (_event, { filePaths, destDir }) => {
+    const targetOf = (p) => path.join(destDir, path.basename(p));
+    const moving = filePaths.filter((p) => path.dirname(p) !== destDir);
+    const free = new Set(await missingPaths(moving.map(targetOf)));
+    return moving.filter((p) => !free.has(targetOf(p)));
+  });
 
   // `resolutions` maps a source path to 'replace' | 'skip' | 'keep' for files
   // that collide at the destination (see find-transfer-conflicts); anything
