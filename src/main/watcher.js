@@ -29,6 +29,7 @@ function isImage(filePath) {
  *   { type: 'moved',   filePath, from, fileId, size, mtimeMs } — new file matched a lost row
  *   { type: 'note',    filePath, noteId, note }     — note found by reading the file
  *   { type: 'ready' }                               — initial scan finished
+ *   { type: 'groups' }                              — files left; groups changed
  *   { type: 'error',   message, code }
  *
  * Identity model:
@@ -112,6 +113,30 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     }
   }
 
+  // Files that went missing may only have been renamed, so their groups are
+  // settled once things have been quiet and any re-matching has finished.
+  const GROUP_SETTLE_MS = 2000;
+  const departures = new Map(); // file id -> path it left
+  let settleTimer = null;
+  function noteDeparture(id, filePath) {
+    departures.set(id, filePath);
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(async () => {
+      while (pending.size && !closed) await Promise.allSettled([...pending]);
+      const batch = new Map(departures);
+      departures.clear();
+      try {
+        if (db.settleGroups(database, batch)) onEvent({ type: 'groups' });
+      } catch (err) { console.error('[watcher] group cleanup failed', err); }
+    }, GROUP_SETTLE_MS);
+  }
+
+  function track(promise) {
+    const p = promise.finally(() => pending.delete(p));
+    pending.add(p);
+    return p;
+  }
+
   const origClose = watcher.close.bind(watcher);
   watcher.close = () => { closed = true; return origClose(); };
 
@@ -138,10 +163,8 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   }
 
   watcher.on('add', (filePath, stats) => {
-    const p = handleAdd(filePath, stats)
-      .catch((err) => console.error('[watcher] handleAdd failed for', filePath, err))
-      .finally(() => pending.delete(p));
-    pending.add(p);
+    track(handleAdd(filePath, stats)
+      .catch((err) => console.error('[watcher] handleAdd failed for', filePath, err)));
   });
   watcher.on('change', (filePath, stats) => handleChange(filePath, stats));
   watcher.on('unlink', (filePath) => handleUnlink(filePath));
@@ -173,6 +196,9 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       lastKnownPath.set(row.id, filePath);
       db.markLost(database, filePath);
       onEvent({ type: 'lost', filePath, fileId: row.id });
+      // Renamed while unwatched: the scan may already have reported the new name.
+      await rematchRecentAdd(row, filePath);
+      noteDeparture(row.id, filePath);
     }
   }
 
@@ -263,7 +289,8 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       lastKnownPath.set(row.id, filePath);
       db.markLost(database, filePath);
       onEvent({ type: 'lost', filePath, fileId: row.id });
-      rematchRecentAdd(row, filePath).catch((err) => console.error('[watcher] rematch failed', err));
+      track(rematchRecentAdd(row, filePath).catch((err) => console.error('[watcher] rematch failed', err)));
+      noteDeparture(row.id, filePath);
     } else {
       onEvent({ type: 'removed', filePath, tracked: false });
     }

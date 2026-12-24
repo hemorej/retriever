@@ -254,10 +254,52 @@ function removeGroupMembers(db, groupId, fileIds) {
   for (const fid of fileIds) del.run(groupId, fid);
 }
 
+// Takes files that left their folder out of their groups, then discards any of
+// those groups with fewer than two files on hand. `departures` maps file id ->
+// the path it left; a file that is back in that folder (renamed) stays, and so
+// does a group whose members all went to the same place. Only group rows are
+// deleted. Returns whether anything changed.
+function settleGroups(db, departures) {
+  const membersOf = db.prepare(
+    `SELECT files.id AS id, files.path AS path FROM group_members
+     JOIN files ON files.id = group_members.file_id WHERE group_id = ?`
+  );
+  const tx = db.transaction(() => {
+    let changed = false;
+    for (const { id } of db.prepare('SELECT id FROM groups').all()) {
+      const departed = [];
+      const destinations = new Set();
+      let stayed = 0;
+      for (const m of membersOf.all(id)) {
+        const from = departures.get(m.id);
+        const to = m.path && path.dirname(m.path);
+        if (from && to !== path.dirname(from)) {
+          departed.push(m.id);
+          destinations.add(to);
+        } else if (m.path) {
+          stayed += 1;
+        }
+      }
+      if (!departed.length || (!stayed && destinations.size === 1)) continue;
+      removeGroupMembers(db, id, departed);
+      if (membersOf.all(id).filter((m) => m.path).length < 2) deleteGroup(db, id);
+      changed = true;
+    }
+    return changed;
+  });
+  return tx();
+}
+
 // Every group with its currently-present members, as
 // [{ id, name, memberPaths, keyPath }]. Lost members (path NULL) are kept in
 // the table but omitted here; the first present member is the cover.
 function getAllGroups(db) {
+  // A group left with a single file is discarded (the file itself is kept).
+  db.prepare(
+    `DELETE FROM groups WHERE id IN (
+       SELECT group_id FROM group_members JOIN files ON files.id = group_members.file_id
+       GROUP BY group_id HAVING COUNT(files.path) = 1)`
+  ).run();
   const rows = db
     .prepare(
       `SELECT groups.id AS id, groups.name AS name, files.path AS path
@@ -282,6 +324,7 @@ module.exports = {
   addGroupMembers,
   removeGroupMembers,
   getAllGroups,
+  settleGroups,
   openDb,
   getByPath,
   getByHash,

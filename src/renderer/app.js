@@ -860,6 +860,17 @@
           state.groups = [];
         }
       }
+      // sqlite can reuse a deleted group's id, so no tab may keep it expanded.
+      function forgetExpansion(gid) {
+        state.expandedGroups.delete(gid);
+        for (const t of state.tabs) if (t.expandedGroups) t.expandedGroups = t.expandedGroups.filter((id) => id !== gid);
+      }
+      async function reloadGroups() {
+        const before = state.groups.map((g) => g.id);
+        await hydrateGroups();
+        const kept = new Set(state.groups.map((g) => g.id));
+        for (const id of before) if (!kept.has(id)) forgetExpansion(id);
+      }
 
       // ---------- notes ----------
       function noteOf(p) {
@@ -999,6 +1010,8 @@
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
           if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; onFileChanged(evt.filePath); }
+        } else if (evt.type === 'groups') {
+          reloadGroups();
         } else if (evt.type === 'note') {
           setFileNote(evt.filePath, evt.noteId, evt.note);
         } else if (evt.type === 'removed') {
@@ -1568,9 +1581,8 @@
       }
       function ungroup(gid) {
         const i = state.groups.findIndex((g) => g.id === gid);
-        if (i !== -1) { state.expandedGroups.delete(gid); state.groups.splice(i, 1); }
-        // sqlite can reuse a deleted group's id, so no tab may keep it expanded.
-        for (const t of state.tabs) if (t.expandedGroups) t.expandedGroups = t.expandedGroups.filter((id) => id !== gid);
+        if (i !== -1) state.groups.splice(i, 1);
+        forgetExpansion(gid);
         window.retriever.deleteGroup(gid).catch((e) => toast(e.message, 'error'));
       }
       function toggleExpand(gid) {
@@ -1764,7 +1776,26 @@
           }
           const r = await window.retriever[mode === 'move' ? 'moveFiles' : 'copyFiles'](paths, destDir, resolutions);
           const moved = r.done.length;
-          if (mode === 'move' && moved) state.selection = [];
+          if (mode === 'move' && moved) {
+            state.selection = [];
+            // Don't wait on the watcher: it can miss events, and a tagged file
+            // would linger as a "lost" tile although we know where it went.
+            flushFsEvents();
+            for (const p of r.sources) {
+              noteDeparture(p);
+              state.files.delete(p);
+            }
+            // Groups list members by path. Within the root the watcher's
+            // 'moved' event re-points them; outside it, drop them from view.
+            if (!(destDir + '/').startsWith(activeTab.value.rootDir + '/')) {
+              const gone = new Set(r.sources);
+              for (const g of state.groups) {
+                g.memberPaths = g.memberPaths.filter((p) => !gone.has(p));
+                if (gone.has(g.keyPath)) g.keyPath = g.memberPaths[0];
+              }
+              state.groups = state.groups.filter((g) => g.memberPaths.length);
+            }
+          }
           const verb = mode === 'move' ? 'moved' : 'copied';
           const notes = [];
           if (r.replaced) notes.push(`${r.replaced} replaced`);
