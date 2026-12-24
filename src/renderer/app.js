@@ -1120,6 +1120,7 @@
         return m;
       });
       const groupById = computed(() => new Map(state.groups.map((g) => [g.id, g])));
+      const groupByKey = computed(() => new Map(state.groups.map((g) => [g.keyPath, g])));
 
       const allFiles = computed(() => Array.from(state.files.values()));
 
@@ -1571,7 +1572,8 @@
       function addSelectionToGroup(gid) {
         const g = groupById.value.get(gid);
         if (!g) return;
-        const added = state.selection.filter((p) => !g.memberPaths.includes(p));
+        const members = new Set(g.memberPaths);
+        const added = state.selection.filter((p) => !members.has(p));
         if (!added.length) return;
         g.memberPaths.push(...added);
         window.retriever.addToGroup(gid, added).catch((e) => toast(e.message, 'error'));
@@ -1580,9 +1582,9 @@
       function removeSelectionFromGroup(gid) {
         const g = groupById.value.get(gid);
         if (!g) return;
-        const removed = state.selection.filter((p) => g.memberPaths.includes(p));
+        const removed = g.memberPaths.filter((p) => selectionSet.value.has(p));
         if (!removed.length) return;
-        const remaining = g.memberPaths.filter((p) => !removed.includes(p));
+        const remaining = g.memberPaths.filter((p) => !selectionSet.value.has(p));
         if (remaining.length < 2) { ungroup(gid); return; }
         g.memberPaths = remaining;
         if (!remaining.includes(g.keyPath)) g.keyPath = remaining[0];
@@ -1593,7 +1595,7 @@
       function groupSelectionAction(gid) {
         const g = groupById.value.get(gid);
         if (!g || !state.selection.length) return null;
-        const inside = state.selection.filter((p) => g.memberPaths.includes(p)).length;
+        const inside = g.memberPaths.filter((p) => selectionSet.value.has(p)).length;
         if (inside === 0) return 'add';
         return inside === state.selection.length ? 'remove' : null;
       }
@@ -1611,7 +1613,7 @@
       // one only contributes the members actually selected.
       function openSelectionInEditor() {
         const paths = [...new Set(state.selection.flatMap((p) => {
-          const g = state.groups.find((g) => g.keyPath === p);
+          const g = groupByKey.value.get(p);
           return g && !state.expandedGroups.has(g.id) ? g.memberPaths.filter((q) => state.files.has(q)) : [p];
         }))];
         if (!paths.length) return;
@@ -1649,19 +1651,17 @@
       // Dragging an unselected tile drags just that tile; dragging a selected
       // one drags the whole selection. Group tiles stand in for all members.
       function onTileDragStart(e, p) {
-        if (!state.selection.includes(p)) selectSingle(p);
+        if (!selectionSet.value.has(p)) selectSingle(p);
         const paths = expandGroups(state.selection);
         e.dataTransfer.setData('application/x-retriever-files', JSON.stringify(paths));
         e.dataTransfer.effectAllowed = 'move';
       }
       // Group tiles are selected by their key file but stand in for every member.
       function expandGroups(paths) {
-        const out = [];
-        for (const sp of paths) {
-          const g = state.groups.find((g) => g.keyPath === sp);
-          for (const q of (g ? g.memberPaths : [sp])) if (!out.includes(q)) out.push(q);
-        }
-        return out;
+        return [...new Set(paths.flatMap((p) => {
+          const g = groupByKey.value.get(p);
+          return g ? [...g.memberPaths] : [p];
+        }))];
       }
       // Resolves with { action, applyAll }, or null if the user cancels.
       let conflictResolve = null;
@@ -1814,8 +1814,10 @@
           try { await window.retriever.trashPath(p); } catch (e) { toast(e.message, 'error'); }
         }
         toast(`Moved ${paths.length} file${paths.length === 1 ? '' : 's'} to Trash`);
-        state.selection = state.selection.filter(p => !paths.includes(p));
-        if (state.viewMode === 'viewer' && paths.includes(activePath.value)) backToGrid();
+        const deleted = new Set(paths);
+        const viewingDeleted = state.viewMode === 'viewer' && deleted.has(activePath.value);
+        state.selection = state.selection.filter((p) => !deleted.has(p));
+        if (viewingDeleted) backToGrid();
       }
 
       // ---------- tree folder context menu ----------
@@ -1949,8 +1951,28 @@
         const page = sheetPages.value[Math.min(sheet.page, sheetPages.value.length) - 1] || [];
         return page.map((p) => state.files.get(p)).filter(Boolean);
       });
+      const sheetSelectedSet = computed(() => new Set(activeTab.value.sheet.selected));
+
+      // The source strip only mounts the cells around its scroll position, like
+      // the grid. SF_STRIDE is .sf-cell's width plus .sf-track's gap.
+      const SF_STRIDE = 104, SF_OVERSCAN = 5;
+      const sfScrollLeft = ref(0);
+      const windowWidth = ref(window.innerWidth); // the strip spans the window
+      window.addEventListener('resize', () => { windowWidth.value = window.innerWidth; });
+      function onSheetStripScroll(e) { sfScrollLeft.value = e.target.scrollLeft; }
+      const sheetStrip = computed(() => {
+        const files = sheetSourceFiles.value;
+        const shown = Math.ceil(windowWidth.value / SF_STRIDE) + 2 * SF_OVERSCAN;
+        const first = Math.floor(sfScrollLeft.value / SF_STRIDE) - SF_OVERSCAN;
+        const start = Math.max(0, Math.min(first, files.length - shown));
+        return {
+          files: files.slice(start, start + shown),
+          style: { width: `${files.length * SF_STRIDE}px`, paddingLeft: `${start * SF_STRIDE}px` },
+        };
+      });
       function switchToSheet() {
         if (!activeTab.value.rootDir) return;
+        if (state.viewMode !== 'sheet') sfScrollLeft.value = 0; // the strip is about to mount
         state.viewMode = 'sheet';
         state.comparePaths.length = 0;
         const sheet = activeTab.value.sheet;
@@ -1967,7 +1989,7 @@
           const a = order.indexOf(last), b = order.indexOf(p);
           if (a !== -1 && b !== -1) {
             const [lo, hi] = a < b ? [a, b] : [b, a];
-            for (const q of order.slice(lo, hi + 1)) if (!sheet.selected.includes(q)) sheet.selected.push(q);
+            sheet.selected = [...new Set([...sheet.selected, ...order.slice(lo, hi + 1)])];
             return;
           }
         }
@@ -2624,7 +2646,7 @@
         groupMembership, groupById, allFiles, tagCounts, typeCounts, sortedFiles,
         gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
         compareMode, compareGridDims, comparableSelectionCount, openCompareView, exitCompareToSingle,
-        sheetSourceFiles, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
+        sheetSourceFiles, sheetSelectedSet, sheetStrip, onSheetStripScroll, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
         switchToSheet, switchToBrowse, toggleSheetView, toggleSheetSelect, selectAllSheetSource,
         clearSheetSelection, resetSheetLayout, sheetStepPage, exportContactSheet, sheetExportLabel, sheetExportPct,
         gridAreaEl, onGridScroll, tileGridPosition, rowHasBox, gridRowHeight, gridRowTemplate, gridTotalRows,
@@ -3219,10 +3241,12 @@
             <span>{{ sheetSourceFiles.length }} files · {{ activeTab.sheet.selected.length }} selected</span>
             <span class="push"><span class="sf-action" @click="selectAllSheetSource">Select all</span><span class="sf-action" @click="clearSheetSelection">Clear</span></span>
           </div>
-          <div class="sf-row">
-            <div class="sf-cell" v-for="f in sheetSourceFiles" :key="f.path" :class="{ selected: activeTab.sheet.selected.includes(f.path) }" @click="toggleSheetSelect($event, f.path)">
-              <div class="sf-thumb"><img :src="gridThumbSrc(f.path)" /></div>
-              <div class="sf-name">{{ f.name }}</div>
+          <div class="sf-row" @scroll="onSheetStripScroll">
+            <div class="sf-track" :style="sheetStrip.style">
+              <div class="sf-cell" v-for="f in sheetStrip.files" :key="f.path" :class="{ selected: sheetSelectedSet.has(f.path) }" @click="toggleSheetSelect($event, f.path)">
+                <div class="sf-thumb"><img :src="gridThumbSrc(f.path)" /></div>
+                <div class="sf-name">{{ f.name }}</div>
+              </div>
             </div>
           </div>
         </div>
