@@ -69,7 +69,10 @@ CREATE TABLE IF NOT EXISTS note_checks (
 
 CREATE INDEX IF NOT EXISTS idx_note_hashes_size ON note_hashes(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
-CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
+-- (path, size) lets getLostBySize skip lost rows of other sizes. The planner
+-- prefers any index on path alone, so the one it replaces has to go.
+DROP INDEX IF EXISTS idx_files_path;
+CREATE INDEX IF NOT EXISTS idx_files_path_size ON files(path, size);
 `;
 
 // Opens (creating if needed) retriever.sqlite3 in userDataDir with WAL and

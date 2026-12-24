@@ -49,6 +49,7 @@ isn't pure JS has to go through `src/preload/index.js` → IPC → main.
   Owns a single `watcher` instance for a single `watchedRoot` at a time —
   choosing a new folder tears down and replaces the watcher, it does not
   layer multiple roots. `startWatching()` is the one place that changes.
+  Its events carry the renderer's `watchId`, which drops those of older watches.
 - **`src/main/watcher.js`** — chokidar wrapped with the identity model
   (see below) and normalized into `{type, ...}` events forwarded to the
   renderer as a single `fs-event` IPC channel. Event types: `added`, `changed`,
@@ -63,6 +64,8 @@ isn't pure JS has to go through `src/preload/index.js` → IPC → main.
   `note_checks`; the note then arrives as a separate `note` event.
 - **`src/main/hash.js`** — xxhash64 over full file contents; used only for
   identity, not security.
+- **`src/main/dimensions.js`** — image size from the file header; **`limit.js`** —
+  bounded concurrency for anything that touches many files.
 - **`src/main/thumbnails.js`** + **`thumbnail-worker.js`** — disk-cached grid
   thumbnails (key = path+size+mtime+dimension+quality) and TIFF PNG previews,
   generated inside a worker_thread pool by the Rust addon, falling back to
@@ -104,7 +107,7 @@ that happens). This keeps the catalog small regardless of library size and
 means most `add`/`unlink` events are just reported to the UI as plain
 filesystem entries with no db lookup at all. When a *tracked* file
 disappears, its row is kept with `path = NULL` ("lost") rather than
-deleted; a new file whose size matches a lost row gets hash-compared, and
+deleted (unless its `/Volumes` drive is merely unmounted); a new file whose size matches a lost row gets hash-compared, and
 a match re-points the row (`moved`) instead of creating a new one.
 
 ### Renderer performance guardrails — don't remove these without reason
@@ -127,8 +130,14 @@ Related guardrails in the same file, all serving the same problem:
 - `state.filters.includeSubfolders` defaults `false` and `beginWatch()`
   sets `folderFilter` to the watched root itself — browsing is scoped to
   one folder's direct contents by default, not the whole recursive tree.
-- `isNew()` derives the "just added" ring from `state.now` (a single
-  ticking ref) instead of a `setTimeout` per file.
+- The "just added" ring reads `state.newPaths`, filled per event batch and
+  only outside scans. Don't drive it from a ticking clock: the root template
+  holds every tile, so a tick re-renders the whole app.
+- Thumbnail requests queue in the renderer (`requestGridThumb`), the latest
+  render's first, so tiles on screen never wait for ones scrolled past.
+- The contact sheet's source strip is windowed too (`sheetStrip`).
+- `state.imagePreviews` (multi-MB TIFF data URLs) is capped at `MAX_PREVIEWS`.
+- `sortedFolderFiles` sorts before filtering, on keys read once per file.
 - Tiles use `get-thumbnail` (small, cached) via `gridThumbSrc`, never
   full-resolution files or `get-image-preview` (2000px PNG, TIFF only).
 - `selectionSet` gives O(1) selection lookups per tile.

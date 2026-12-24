@@ -38,6 +38,16 @@
     const h = Math.round(m / 60);
     return `${h} hour${h === 1 ? '' : 's'} ago`;
   }
+  // Runs the async fn over items, at most `max` at a time.
+  async function eachLimit(items, max, fn) {
+    const queue = [...items];
+    await Promise.all(Array.from({ length: Math.min(max, queue.length) }, async () => {
+      while (queue.length) await fn(queue.shift());
+    }));
+  }
+  function preloadImage(src) {
+    return new Promise((resolve) => { const img = new Image(); img.onload = img.onerror = resolve; img.src = src; });
+  }
   function isTypingTarget(el) {
     return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
@@ -447,24 +457,31 @@
       return {
         literal: 'renamed', postfix: '', startAt: 1, digits: 3, separator: '_', caseMode: 'lower',
         useCounter: true, useCaptureDate: false, useDimensions: false, useOriginalName: false, useFolder: false,
+        loadingDims: false,
       };
     },
-    mounted() {
-      // Capture date and dimensions are lazily fetched (same as the info strip /
-      // viewer do) so the preview table can show real values, not placeholders.
-      for (const f of this.files) {
-        if (!f.info) window.retriever.getFileInfo(f.path).then((info) => { if (info) f.info = info; });
-        if (!f.dims) {
-          const img = new Image();
-          img.onload = () => { f.dims = { w: img.naturalWidth, h: img.naturalHeight }; };
-          img.src = fileUrl(f.path);
+    watch: {
+      // Read only once they're part of the pattern.
+      async useDimensions(on) {
+        const files = this.files.filter((f) => !f.dims);
+        if (!on || !files.length || this.loadingDims) return;
+        this.loadingDims = true;
+        try {
+          const dims = await window.retriever.getDimensions(files.map((f) => f.path));
+          files.forEach((f, i) => { if (dims[i]) f.dims = dims[i]; });
+        } finally {
+          this.loadingDims = false;
         }
-      }
+      },
     },
     methods: {
+      rename() {
+        if (this.useDimensions && this.loadingDims) return; // names still hold placeholders
+        this.$emit('rename', this.previews);
+      },
       captureDateStr(f) {
-        if (!f.info || !f.info.mtimeMs) return '….-..-..';
-        const d = new Date(f.info.mtimeMs);
+        if (!f.mtimeMs) return '….-..-..';
+        const d = new Date(f.mtimeMs);
         const pad = (n) => String(n).padStart(2, '0');
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
       },
@@ -551,7 +568,7 @@
             <span class="note">Renames on disk. Undo with ⌘Z.</span>
             <div class="actions">
               <div class="btn ghost" @click="$emit('close')">Cancel</div>
-              <div class="btn accent" @click="$emit('rename', previews)">Rename {{ files.length }}</div>
+              <div class="btn accent" @click="rename">Rename {{ files.length }}</div>
             </div>
           </div>
         </div>
@@ -677,6 +694,7 @@
         subfoldersCache: reactive(new Map()),
         imagePreviews: reactive(new Map()),
         gridThumbs: reactive(new Map()),
+        staleThumbs: reactive(new Set()), // paths whose gridThumbs entry is out of date
         viewMode: 'grid',
         comparePaths: reactive([]),
         thumbSize: 140,
@@ -712,7 +730,7 @@
         toastMessage: '',
         toastKind: 'success',
         undoStack: [],
-        now: Date.now(),
+        newPaths: reactive(new Set()), // files that just appeared, for the "new" ring
         hasIndexedOnce: false,
       });
 
@@ -723,8 +741,6 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => { state.toastMessage = ''; }, 2600);
       }
-
-      setInterval(() => { state.now = Date.now(); }, 1000);
 
       const activeTab = computed(() => state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0]);
       const watchingCount = computed(() => state.tabs.filter((t) => t.watching).length);
@@ -744,15 +760,26 @@
       // tick instead of one Vue update per file.
       let eventQueue = [];
       let flushScheduled = false;
+      let watchId = null; // of the current watch; events of any other are stale
+      let scanning = false; // from the start of a watch until its 'ready', seeded or not
       const pendingRenames = new Map(); // old path -> new path, for renames we initiated
       function queueFsEvent(evt) {
+        if (evt.watchId && evt.watchId !== watchId) return;
         eventQueue.push(evt);
         if (!flushScheduled) {
           flushScheduled = true;
           // The initial scan emits thousands of events and every flush
           // re-derives the whole grid, so batch coarser while indexing.
-          setTimeout(flushFsEvents, state.indexing.active ? 300 : 50);
+          setTimeout(flushFsEvents, scanning ? 300 : 50);
         }
+      }
+      // Drops whatever the previous watch still had queued and points the single
+      // watcher in main at rootDir.
+      function startWatch(rootDir) {
+        eventQueue = [];
+        scanning = true;
+        watchId = uid('watch');
+        return window.retriever.watchFolder(rootDir, watchId);
       }
       function flushFsEvents() {
         flushScheduled = false;
@@ -760,9 +787,14 @@
         eventQueue = [];
         const counts = { added: 0, removed: 0, lost: 0, moved: 0 };
         let errored = false;
+        const fresh = [];
         for (const evt of batch) {
           if (evt.type === 'error') errored = true;
-          applyFsEvent(evt, counts);
+          applyFsEvent(evt, counts, fresh);
+        }
+        if (fresh.length) {
+          for (const p of fresh) state.newPaths.add(p);
+          setTimeout(() => { for (const p of fresh) state.newPaths.delete(p); }, 3000);
         }
         if (errored) return; // error event already set the receipt directly
         const parts = [];
@@ -780,10 +812,6 @@
           state.receipt.amber = false;
         }
       }
-      function isNew(f) {
-        return state.hasIndexedOnce && f.addedAt && (state.now - f.addedAt) < 3000;
-      }
-
       // ---------- per-root snapshot cache (instant repaint on tab switch) ----------
       // Kept outside `state` deliberately, so activateTab()'s clear doesn't
       // wipe it — a lightweight {path,size,mtimeMs} listing per watched root,
@@ -939,13 +967,15 @@
         };
       }
 
-      function applyFsEvent(evt, counts) {
+      // `fresh` collects files that appeared live, as opposed to in a scan.
+      function applyFsEvent(evt, counts, fresh) {
         if (evt.type === 'added') {
           if (!isImagePath(evt.filePath)) return;
           const already = state.files.get(evt.filePath);
           if (seededPaths && seededPaths.has(evt.filePath)) {
             confirmedPaths.add(evt.filePath);
             if (already) {
+              if (already.mtimeMs !== evt.mtimeMs) onFileChanged(evt.filePath); // edited while unwatched
               already.size = evt.size;
               already.mtimeMs = evt.mtimeMs;
               setFileNote(evt.filePath, evt.noteId, evt.note);
@@ -961,10 +991,14 @@
             info: null, dims: null, size: evt.size, mtimeMs: evt.mtimeMs,
           });
           setFileNote(evt.filePath, evt.noteId, evt.note);
+          if (!scanning) {
+            fresh.push(evt.filePath);
+            if (state.gridThumbs.has(evt.filePath)) onFileChanged(evt.filePath); // replaced
+          }
           counts.added += 1;
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
-          if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; }
+          if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; onFileChanged(evt.filePath); }
         } else if (evt.type === 'note') {
           setFileNote(evt.filePath, evt.noteId, evt.note);
         } else if (evt.type === 'removed') {
@@ -985,6 +1019,7 @@
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
+          if (!prev && !scanning) fresh.push(evt.filePath);
           const meta = prev || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
           noteDeparture(evt.from, evt.filePath);
           if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
@@ -1013,6 +1048,7 @@
           if (i !== -1) state.selection[i] = evt.filePath;
           counts.moved += 1;
         } else if (evt.type === 'ready') {
+          scanning = false;
           state.indexing.active = false;
           state.hasIndexedOnce = true;
           applyPersistedTags(); // catch files that landed before hydrateTags resolved
@@ -1039,7 +1075,7 @@
       });
 
       async function beginWatch(rootDir) {
-        eventQueue = [];
+        const watching = startWatch(rootDir);
         seededPaths = null;
         confirmedPaths = null;
         state.files.clear();
@@ -1062,6 +1098,7 @@
         tab.label = basename(rootDir) || rootDir;
         tab.sheet = defaultSheet();
         selectFolder(rootDir);
+        await watching;
         hydrateTags();
         hydrateGroups();
       }
@@ -1081,12 +1118,10 @@
           selectFolder(parent);
           return;
         }
-        await window.retriever.watchFolder(parent);
         await beginWatch(parent);
       }
       async function useDefaultFolder() {
         const dir = (state.homeDir || await window.retriever.getHomeDir()) + '/Pictures';
-        await window.retriever.watchFolder(dir);
         await beginWatch(dir);
       }
 
@@ -1097,6 +1132,7 @@
         return m;
       });
       const groupById = computed(() => new Map(state.groups.map((g) => [g.id, g])));
+      const groupByKey = computed(() => new Map(state.groups.map((g) => [g.keyPath, g])));
 
       const allFiles = computed(() => Array.from(state.files.values()));
 
@@ -1119,11 +1155,39 @@
         return c;
       });
 
-      const visibleFiles = computed(() => {
-        let list = folderFiles.value; // same folder scoping, already computed once
-        if (state.search.trim()) {
-          const q = state.search.trim().toLowerCase();
-          list = list.filter((f) => f.name.toLowerCase().includes(q));
+      // One shared Collator: String.prototype.localeCompare builds locale
+      // machinery per call, which dominates sorting tens of thousands of names.
+      const nameCollator = new Intl.Collator();
+      // The folder's files in order, before filtering, so that typing a search
+      // never sorts. Keys are read once per file: comparing through Vue's proxies
+      // costs more than the comparison itself.
+      const sortedFolderFiles = computed(() => {
+        const byName = state.sortMode === 'name';
+        const dir = state.sortDir === 'asc' ? 1 : -1;
+        const keyed = folderFiles.value.map((file) => ({ file, key: byName ? file.name : file.mtimeMs }));
+        keyed.sort(byName
+          ? (a, b) => nameCollator.compare(a.key, b.key) * dir
+          : (a, b) => (a.key - b.key) * dir);
+        return keyed.map((k) => k.file);
+      });
+      const lowerNames = computed(() => sortedFolderFiles.value.map((f) => f.name.toLowerCase()));
+
+      // What the grid is filtered by; follows the search box once typing pauses.
+      const searchQuery = ref('');
+      let searchTimer = null;
+      watch(() => state.search, (text) => {
+        const q = text.trim().toLowerCase();
+        clearTimeout(searchTimer);
+        if (!q) searchQuery.value = '';
+        else searchTimer = setTimeout(() => { searchQuery.value = q; }, 120);
+      });
+
+      const sortedFiles = computed(() => {
+        let list = sortedFolderFiles.value;
+        if (searchQuery.value) {
+          const q = searchQuery.value;
+          const names = lowerNames.value;
+          list = list.filter((_, i) => names[i].includes(q));
         }
         if (state.filters.types.size) list = list.filter((f) => state.filters.types.has(extname(f.path)));
         if (state.filters.tags.size) {
@@ -1133,17 +1197,6 @@
         }
         if (state.filters.untaggedOnly) list = list.filter((f) => f.tags.length === 0);
         if (state.filters.groupedOnly) list = list.filter((f) => groupMembership.value.has(f.path));
-        return list;
-      });
-
-      // One shared Collator: String.prototype.localeCompare builds locale
-      // machinery per call, which dominates sorting tens of thousands of names.
-      const nameCollator = new Intl.Collator();
-      const sortedFiles = computed(() => {
-        const list = [...visibleFiles.value];
-        const dir = state.sortDir === 'asc' ? 1 : -1;
-        if (state.sortMode === 'name') list.sort((a, b) => nameCollator.compare(a.name, b.name) * dir);
-        else list.sort((a, b) => (a.mtimeMs - b.mtimeMs) * dir);
         return list;
       });
 
@@ -1386,45 +1439,44 @@
       function selectAll() { state.selection = [...navOrder.value]; }
 
       // ---------- tags ----------
-      async function applyTagToSelection(name) {
-        const targets = state.selection.length ? state.selection : [];
-        for (const p of targets) {
-          const f = state.files.get(p);
-          if (!f) continue;
-          const prevTags = [...f.tags];
-          const res = await window.retriever.tagFile(p, name);
-          f.tags = res.tags;
-          persistedTags[p] = [...res.tags];
-          state.undoStack.push({ type: 'tags', path: p, prevTags });
-        }
+      // Changes run in order, each seeing the tags the last one left, however
+      // long the files take to read. `choose` gets the selection as [path, file]
+      // pairs and returns { paths, action, name } for main's 'tag-files'.
+      let tagWork = Promise.resolve();
+      function changeTags(choose) {
+        const selected = [...state.selection];
+        tagWork = tagWork.then(async () => {
+          const { paths, action, name } = choose(selected.map((p) => [p, state.files.get(p)]).filter(([, f]) => f));
+          if (!paths.length) return;
+          if (action === 'set' && paths.length > 50) toast(`Tagging ${paths.length} files…`, 'notice');
+          const files = new Map(paths.map((p) => [p, state.files.get(p)]));
+          const { done, failed } = await window.retriever.tagFiles(paths, action, name);
+          for (const { filePath: p, tags } of done) {
+            const f = files.get(p);
+            state.undoStack.push({ type: 'tags', path: p, prevTags: [...f.tags] });
+            f.tags = tags;
+            if (tags.length) persistedTags[p] = [...tags]; else delete persistedTags[p];
+          }
+          if (failed.length) toast(`Couldn’t tag ${failed.length} file${failed.length === 1 ? '' : 's'}: ${failed[0].error}`, 'error');
+        }).catch((e) => toast(e.message, 'error'));
+        return tagWork;
+      }
+      const pathsOf = (files) => files.map(([p]) => p);
+      function applyTagToSelection(name) {
+        return changeTags((files) => ({ paths: pathsOf(files), action: 'set', name }));
       }
       // Keyboard toggle: if every selected file already has the tag, remove it
       // from all of them; otherwise add it to the ones missing it.
-      async function toggleTagOnSelection(name) {
-        const files = state.selection.map((p) => [p, state.files.get(p)]).filter(([, f]) => f);
-        if (!files.length) return;
-        const removing = files.every(([, f]) => f.tags.includes(name));
-        for (const [p, f] of files) {
-          if (!removing && f.tags.includes(name)) continue;
-          const prevTags = [...f.tags];
-          const res = removing
-            ? await window.retriever.untagFile(p, name)
-            : await window.retriever.tagFile(p, name);
-          f.tags = res.tags;
-          if (res.tags.length) persistedTags[p] = [...res.tags]; else delete persistedTags[p];
-          state.undoStack.push({ type: 'tags', path: p, prevTags });
-        }
+      function toggleTagOnSelection(name) {
+        return changeTags((files) => {
+          const untagged = files.filter(([, f]) => !f.tags.includes(name));
+          return untagged.length
+            ? { paths: pathsOf(untagged), action: 'set', name }
+            : { paths: pathsOf(files), action: 'remove', name };
+        });
       }
-      async function clearTagsForSelection() {
-        for (const p of state.selection) {
-          const f = state.files.get(p);
-          if (!f) continue;
-          const prevTags = [...f.tags];
-          await window.retriever.clearTags(p);
-          f.tags = [];
-          delete persistedTags[p];
-          state.undoStack.push({ type: 'tags', path: p, prevTags });
-        }
+      function clearTagsForSelection() {
+        return changeTags((files) => ({ paths: pathsOf(files), action: 'clear' }));
       }
       function pickFromTagMenu(name) {
         state.tagMenu.open = false;
@@ -1444,31 +1496,56 @@
       // files themselves — lossless, see main/rotate-worker.js. Fresh
       // thumbnails/previews are loaded *before* the CSS rotation is cleared so
       // the tile never flashes through a double-rotated state.
+      // One save at a time: until it finishes the rotations still look pending,
+      // and saving them again would rotate the files twice.
+      let savingRotations = false;
+      const savingPaths = new Set();
       async function saveRotationsToDisk() {
+        if (savingRotations) { toast('Still saving the last rotation…', 'notice'); return; }
         const items = [...state.selection]
           .filter((p) => state.rotations[p])
           .map((p) => ({ filePath: p, degrees: state.rotations[p] }));
         if (!items.length) { toast('No pending rotations to save — rotate with [ ] first.', 'notice'); return; }
-        let results;
-        try { results = await window.retriever.rotateFiles(items); } catch (e) { toast(e.message, 'error'); return; }
-        for (const r of results.filter((x) => x.ok)) {
-          const p = r.filePath;
-          state.fileRev[p] = (state.fileRev[p] || 0) + 1;
+        savingRotations = true;
+        for (const i of items) savingPaths.add(i.filePath);
+        try {
+          await writeRotations(items);
+        } catch (e) {
+          toast(e.message, 'error');
+        } finally {
+          savingRotations = false;
+          savingPaths.clear();
+        }
+      }
+      async function writeRotations(items) {
+        const degrees = new Map(items.map((i) => [i.filePath, i.degrees]));
+        const results = await window.retriever.rotateFiles(items);
+        for (const r of results) if (r.ok) rotatedMtimes.set(r.filePath, r.mtimeMs);
+        const rotated = results.filter((x) => x.ok).map((x) => x.filePath);
+        await eachLimit(rotated, 8, async (p) => {
+          const rev = (state.fileRev[p] || 0) + 1;
+          let thumbUrl = '', preview;
           try {
             const thumb = await window.retriever.getThumbnail(p);
-            state.gridThumbs.set(p, thumb ? fileUrl(thumb) + '?r=' + state.fileRev[p] : '');
-            if (isTiffPath(p)) {
-              state.imagePreviews.set(p, await window.retriever.getImagePreview(p));
-            } else {
-              await new Promise((resolve) => { const img = new Image(); img.onload = img.onerror = resolve; img.src = previewSrc(p); });
+            if (thumb) { thumbUrl = fileUrl(thumb) + '?r=' + rev; await preloadImage(thumbUrl); }
+            // Only a picture on screen in the viewer needs its large version now.
+            if (state.viewMode === 'viewer' && (p === activePath.value || state.comparePaths.includes(p))) {
+              if (isTiffPath(p)) preview = await window.retriever.getImagePreview(p);
+              else await preloadImage(fileUrl(p) + '?r=' + rev);
             }
-          } catch { /* the watcher's change event will still refresh size/mtime */ }
+          } catch { /* shown again from disk on demand */ }
+          state.fileRev[p] = rev;
+          state.gridThumbs.set(p, thumbUrl);
+          dropPreview(p);
+          if (preview) setPreview(p, preview);
           const f = state.files.get(p);
           if (f) { f.dims = null; f.info = null; }
-          state.rotations[p] = 0;
-          // Rotation undo entries for this file no longer describe anything.
-          state.undoStack = state.undoStack.filter((a) => !(a.type === 'rotate' && a.path === p));
-        }
+          // Whatever was turned further while saving stays pending.
+          state.rotations[p] = ((state.rotations[p] || 0) - degrees.get(p) + 360) % 360;
+        });
+        // Rotation undo entries for these files no longer describe anything.
+        const saved = new Set(rotated);
+        state.undoStack = state.undoStack.filter((a) => !(a.type === 'rotate' && saved.has(a.path)));
         const failed = results.filter((x) => !x.ok);
         const done = results.length - failed.length;
         const tagged = results.filter((x) => x.ok && x.method === 'tag').length;
@@ -1484,6 +1561,7 @@
         const members = [...state.selection];
         const key = members[0];
         const name = stripExt(key) + '_seq';
+        if (members.length > 50) toast(`Grouping ${members.length} files…`, 'notice');
         try {
           const id = await window.retriever.createGroup(name, members);
           state.groups.push({ id, name, memberPaths: members, keyPath: key });
@@ -1511,7 +1589,8 @@
       function addSelectionToGroup(gid) {
         const g = groupById.value.get(gid);
         if (!g) return;
-        const added = state.selection.filter((p) => !g.memberPaths.includes(p));
+        const members = new Set(g.memberPaths);
+        const added = state.selection.filter((p) => !members.has(p));
         if (!added.length) return;
         g.memberPaths.push(...added);
         window.retriever.addToGroup(gid, added).catch((e) => toast(e.message, 'error'));
@@ -1520,9 +1599,9 @@
       function removeSelectionFromGroup(gid) {
         const g = groupById.value.get(gid);
         if (!g) return;
-        const removed = state.selection.filter((p) => g.memberPaths.includes(p));
+        const removed = g.memberPaths.filter((p) => selectionSet.value.has(p));
         if (!removed.length) return;
-        const remaining = g.memberPaths.filter((p) => !removed.includes(p));
+        const remaining = g.memberPaths.filter((p) => !selectionSet.value.has(p));
         if (remaining.length < 2) { ungroup(gid); return; }
         g.memberPaths = remaining;
         if (!remaining.includes(g.keyPath)) g.keyPath = remaining[0];
@@ -1533,7 +1612,7 @@
       function groupSelectionAction(gid) {
         const g = groupById.value.get(gid);
         if (!g || !state.selection.length) return null;
-        const inside = state.selection.filter((p) => g.memberPaths.includes(p)).length;
+        const inside = g.memberPaths.filter((p) => selectionSet.value.has(p)).length;
         if (inside === 0) return 'add';
         return inside === state.selection.length ? 'remove' : null;
       }
@@ -1551,7 +1630,7 @@
       // one only contributes the members actually selected.
       function openSelectionInEditor() {
         const paths = [...new Set(state.selection.flatMap((p) => {
-          const g = state.groups.find((g) => g.keyPath === p);
+          const g = groupByKey.value.get(p);
           return g && !state.expandedGroups.has(g.id) ? g.memberPaths.filter((q) => state.files.has(q)) : [p];
         }))];
         if (!paths.length) return;
@@ -1589,19 +1668,17 @@
       // Dragging an unselected tile drags just that tile; dragging a selected
       // one drags the whole selection. Group tiles stand in for all members.
       function onTileDragStart(e, p) {
-        if (!state.selection.includes(p)) selectSingle(p);
+        if (!selectionSet.value.has(p)) selectSingle(p);
         const paths = expandGroups(state.selection);
         e.dataTransfer.setData('application/x-retriever-files', JSON.stringify(paths));
         e.dataTransfer.effectAllowed = 'move';
       }
       // Group tiles are selected by their key file but stand in for every member.
       function expandGroups(paths) {
-        const out = [];
-        for (const sp of paths) {
-          const g = state.groups.find((g) => g.keyPath === sp);
-          for (const q of (g ? g.memberPaths : [sp])) if (!out.includes(q)) out.push(q);
-        }
-        return out;
+        return [...new Set(paths.flatMap((p) => {
+          const g = groupByKey.value.get(p);
+          return g ? [...g.memberPaths] : [p];
+        }))];
       }
       // Resolves with { action, applyAll }, or null if the user cancels.
       let conflictResolve = null;
@@ -1754,8 +1831,10 @@
           try { await window.retriever.trashPath(p); } catch (e) { toast(e.message, 'error'); }
         }
         toast(`Moved ${paths.length} file${paths.length === 1 ? '' : 's'} to Trash`);
-        state.selection = state.selection.filter(p => !paths.includes(p));
-        if (state.viewMode === 'viewer' && paths.includes(activePath.value)) backToGrid();
+        const deleted = new Set(paths);
+        const viewingDeleted = state.viewMode === 'viewer' && deleted.has(activePath.value);
+        state.selection = state.selection.filter((p) => !deleted.has(p));
+        if (viewingDeleted) backToGrid();
       }
 
       // ---------- tree folder context menu ----------
@@ -1768,7 +1847,6 @@
       }
       async function openFolderInNewTab(dir) {
         addTab();
-        await window.retriever.watchFolder(dir);
         await beginWatch(dir);
       }
       function handleFolderContextAction(action) {
@@ -1890,8 +1968,28 @@
         const page = sheetPages.value[Math.min(sheet.page, sheetPages.value.length) - 1] || [];
         return page.map((p) => state.files.get(p)).filter(Boolean);
       });
+      const sheetSelectedSet = computed(() => new Set(activeTab.value.sheet.selected));
+
+      // The source strip only mounts the cells around its scroll position, like
+      // the grid. SF_STRIDE is .sf-cell's width plus .sf-track's gap.
+      const SF_STRIDE = 104, SF_OVERSCAN = 5;
+      const sfScrollLeft = ref(0);
+      const windowWidth = ref(window.innerWidth); // the strip spans the window
+      window.addEventListener('resize', () => { windowWidth.value = window.innerWidth; });
+      function onSheetStripScroll(e) { sfScrollLeft.value = e.target.scrollLeft; }
+      const sheetStrip = computed(() => {
+        const files = sheetSourceFiles.value;
+        const shown = Math.ceil(windowWidth.value / SF_STRIDE) + 2 * SF_OVERSCAN;
+        const first = Math.floor(sfScrollLeft.value / SF_STRIDE) - SF_OVERSCAN;
+        const start = Math.max(0, Math.min(first, files.length - shown));
+        return {
+          files: files.slice(start, start + shown),
+          style: { width: `${files.length * SF_STRIDE}px`, paddingLeft: `${start * SF_STRIDE}px` },
+        };
+      });
       function switchToSheet() {
         if (!activeTab.value.rootDir) return;
+        if (state.viewMode !== 'sheet') sfScrollLeft.value = 0; // the strip is about to mount
         state.viewMode = 'sheet';
         state.comparePaths.length = 0;
         const sheet = activeTab.value.sheet;
@@ -1908,7 +2006,7 @@
           const a = order.indexOf(last), b = order.indexOf(p);
           if (a !== -1 && b !== -1) {
             const [lo, hi] = a < b ? [a, b] : [b, a];
-            for (const q of order.slice(lo, hi + 1)) if (!sheet.selected.includes(q)) sheet.selected.push(q);
+            sheet.selected = [...new Set([...sheet.selected, ...order.slice(lo, hi + 1)])];
             return;
           }
         }
@@ -1961,14 +2059,24 @@
       });
 
       // ---------- file info (lazy) ----------
-      async function ensureFileInfo(f) {
-        if (!f || f.info || f.lost) return;
-        f.info = await window.retriever.getFileInfo(f.path) || {};
-      }
+      // Fetches what the info strip shows about the active file, again whenever
+      // the file changed (which clears info and dims).
+      watch(() => {
+        const f = activeFile.value;
+        return f && !f.lost && (!f.info || !f.dims) ? `${f.path}:${f.mtimeMs}` : null;
+      }, async (key) => {
+        if (!key) return;
+        const f = activeFile.value;
+        const { path: p, mtimeMs } = f;
+        const [info, [dims]] = await Promise.all([window.retriever.getFileInfo(p), window.retriever.getDimensions([p])]);
+        if (f.path !== p || f.mtimeMs !== mtimeMs) return; // outdated
+        if (!f.info) f.info = info || {};
+        if (!f.dims && dims) f.dims = dims;
+      });
+      // Fallback for a header that couldn't be read. A TIFF's preview is scaled
+      // down, so its size would be wrong.
       function onImageLoad(f, e) {
-        if (!f) return;
-        if (!f.dims) f.dims = { w: e.target.naturalWidth, h: e.target.naturalHeight };
-        ensureFileInfo(f);
+        if (f && !f.dims && !isTiffPath(f.path)) f.dims = { w: e.target.naturalWidth, h: e.target.naturalHeight };
       }
 
       // ---------- tabs ----------
@@ -1980,7 +2088,7 @@
       // re-attached the watcher, so an inactive tab just showed an empty,
       // non-watching grid until re-navigated.
       async function activateTab(tab) {
-        eventQueue = [];
+        const watching = startWatch(tab.rootDir);
         state.files.clear();
         state.groups = [];
         state.expandedGroups.clear();
@@ -2020,8 +2128,9 @@
           confirmedPaths = null;
         }
 
-        await window.retriever.watchFolder(tab.rootDir);
+        // Before the await: it acts on the active tab, which may change by then.
         selectFolder(tab.folderFilter || tab.rootDir);
+        await watching;
         hydrateTags();
         hydrateGroups();
       }
@@ -2035,6 +2144,7 @@
         tab.folderFilter = state.folderFilter;
         snapshotCurrentTab(tab); // activateTab restores expansion from the tab
         tabSnapshots.delete(tab.rootDir);
+        state.gridThumbs.clear();
         toast('Rescanning folder…', 'notice');
         await activateTab(tab);
       }
@@ -2075,7 +2185,16 @@
       // snapshot (capped) so a cold relaunch can paint instantly too, via
       // the same seeding path activateTab() uses for a live tab switch.
       const SNAPSHOT_PERSIST_CAP = 5000;
+      // Called on nearly every navigation, often twice, so writes are batched.
+      let sessionTimer = null;
       function saveSession() {
+        clearTimeout(sessionTimer);
+        sessionTimer = setTimeout(writeSession, 250);
+      }
+      window.addEventListener('beforeunload', () => { if (sessionTimer) writeSession(); });
+      function writeSession() {
+        clearTimeout(sessionTimer);
+        sessionTimer = null;
         snapshotCurrentTab();
         const activeRoot = activeTab.value && activeTab.value.rootDir;
         window.retriever.saveSession({
@@ -2216,34 +2335,103 @@
       // TIFF can't be decoded by Chromium's <img> tag, so those need a
       // pre-rendered preview from main (see get-image-preview); everything
       // else still loads straight from disk via fileUrl().
+      // Each preview is several MB, so only the last few used are kept: enough
+      // for a full comparison plus neighbours in the viewer.
+      const MAX_PREVIEWS = 10;
+      const previewUse = new Map(); // path -> when it was last rendered
+      let previewClock = 0;
+      const previewLoads = new Map(); // path -> token of the load in progress
       async function loadImagePreview(p) {
-        if (state.imagePreviews.has(p)) return;
-        state.imagePreviews.set(p, null); // in-flight marker
-        try {
-          state.imagePreviews.set(p, await window.retriever.getImagePreview(p));
-        } catch {
-          state.imagePreviews.set(p, '');
+        if (previewLoads.has(p)) return;
+        const token = {};
+        previewLoads.set(p, token);
+        const url = await window.retriever.getImagePreview(p).catch(() => '');
+        if (previewLoads.get(p) !== token) return; // superseded, see dropPreview
+        previewLoads.delete(p);
+        setPreview(p, url);
+      }
+      function setPreview(p, url) {
+        previewUse.set(p, ++previewClock);
+        state.imagePreviews.set(p, url);
+        while (state.imagePreviews.size > MAX_PREVIEWS) {
+          let oldest = null;
+          for (const q of state.imagePreviews.keys()) {
+            if (oldest === null || (previewUse.get(q) || 0) < (previewUse.get(oldest) || 0)) oldest = q;
+          }
+          dropPreview(oldest);
         }
+      }
+      function dropPreview(p) {
+        previewLoads.delete(p);
+        previewUse.delete(p);
+        state.imagePreviews.delete(p);
       }
       function previewSrc(p) {
         if (!p || !isTiffPath(p)) return fileUrl(p) + (state.fileRev[p] ? '?r=' + state.fileRev[p] : '');
         const cached = state.imagePreviews.get(p);
-        if (cached) return cached;
         if (cached === undefined) loadImagePreview(p);
-        return '';
+        else previewUse.set(p, ++previewClock);
+        return cached || '';
       }
 
       // Small, disk-cached, downscaled thumbnail for grid tiles specifically
       // (see get-thumbnail in main/index.js) — unlike previewSrc above, this
       // never hands the grid a full-resolution file:// URL, TIFF or not.
-      function loadGridThumb(p) {
-        if (state.gridThumbs.has(p)) return;
-        state.gridThumbs.set(p, null); // in-flight marker
-        window.retriever.getThumbnail(p).then((thumbPath) => {
-          state.gridThumbs.set(p, thumbPath ? fileUrl(thumbPath) : '');
-        }).catch(() => {
-          state.gridThumbs.set(p, '');
-        });
+      // Requests wait here rather than in main, and the most recently rendered
+      // go first: after a fast scroll, the tiles on screen don't queue behind
+      // everything that was scrolled past.
+      const MAX_THUMB_REQUESTS = 8;
+      const thumbBatches = []; // one per render, newest last: { paths, next }
+      const thumbWanted = new Map(); // path -> the last batch that asked for it
+      const thumbLoading = new Set();
+      let openBatch = null; // the one the current render is filling
+      function requestGridThumb(p) {
+        if (thumbLoading.has(p)) return;
+        if (!openBatch) {
+          openBatch = { paths: [], next: 0 };
+          thumbBatches.push(openBatch);
+          queueMicrotask(() => { openBatch = null; pumpThumbs(); });
+        }
+        openBatch.paths.push(p);
+        thumbWanted.set(p, openBatch);
+      }
+      function pumpThumbs() {
+        while (thumbLoading.size < MAX_THUMB_REQUESTS && thumbBatches.length) {
+          const batch = thumbBatches[thumbBatches.length - 1];
+          if (batch.next >= batch.paths.length) { thumbBatches.pop(); continue; }
+          const p = batch.paths[batch.next++];
+          if (thumbWanted.get(p) === batch) loadGridThumb(p);
+        }
+      }
+      async function loadGridThumb(p) {
+        thumbWanted.delete(p);
+        thumbLoading.add(p);
+        state.staleThumbs.delete(p);
+        const thumbPath = await window.retriever.getThumbnail(p).catch(() => null);
+        thumbLoading.delete(p);
+        state.gridThumbs.set(p, thumbPath ? fileUrl(thumbPath) : '');
+        if (state.staleThumbs.has(p)) requestGridThumb(p); // changed again meanwhile
+        pumpThumbs();
+      }
+      // Called when a file's content changed outside the app: its thumbnail is
+      // replaced once the new one is ready, its large versions right away.
+      function refreshImage(p) {
+        state.staleThumbs.add(p);
+        dropPreview(p);
+        state.fileRev[p] = (state.fileRev[p] || 0) + 1;
+        const f = state.files.get(p);
+        if (f) { f.info = null; f.dims = null; }
+      }
+      const refreshTimers = new Map(); // path -> timer, so a file being written is refreshed once
+      const rotatedMtimes = new Map(); // path -> mtime of our own rotation, already on screen
+      function onFileChanged(p) {
+        clearTimeout(refreshTimers.get(p));
+        refreshTimers.set(p, setTimeout(() => {
+          refreshTimers.delete(p);
+          const f = state.files.get(p);
+          if (savingPaths.has(p) || (f && rotatedMtimes.get(p) === f.mtimeMs)) return;
+          refreshImage(p);
+        }, 400));
       }
       // Also used by the viewer's filmstrip cells — those must stay on the
       // cheap, cached thumbnail path, not previewSrc/get-image-preview, which
@@ -2252,9 +2440,8 @@
       function gridThumbSrc(p) {
         if (!p) return '';
         const cached = state.gridThumbs.get(p);
-        if (cached) return cached;
-        if (cached === undefined) loadGridThumb(p);
-        return '';
+        if (cached === undefined || state.staleThumbs.has(p)) requestGridThumb(p);
+        return cached || '';
       }
 
       // ---------- undo ----------
@@ -2429,17 +2616,19 @@
 
       onMounted(() => {
         stopMenuActions = window.retriever.onMenuAction(handleMenuAction);
+        // Watched as a string, with counts capped where the menu stops caring,
+        // so that main only rebuilds the menu when an item would change.
         watch(
-          () => ({
+          () => JSON.stringify({
             viewMode: state.viewMode,
             hasFolder: !!activeTab.value.rootDir,
-            selection: state.selection.length,
-            comparable: comparableSelectionCount.value,
+            selection: Math.min(state.selection.length, 2),
+            comparable: Math.min(comparableSelectionCount.value, 2),
             compare: compareMode.value,
-            groups: gridEntries.value.filter((e) => e.type === 'group').length,
+            groups: gridEntries.value.some((e) => e.type === 'group') ? 1 : 0,
           }),
-          (menuState) => window.retriever.setMenuState(menuState),
-          { immediate: true, deep: true },
+          (menuState) => window.retriever.setMenuState(JSON.parse(menuState)),
+          { immediate: true },
         );
         window.addEventListener('keydown', onKeydown);
         window.addEventListener('keyup', onKeyup);
@@ -2550,10 +2739,10 @@
         state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate, fmtElapsed,
         TAGS, tagMeta, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
-        groupMembership, groupById, allFiles, tagCounts, typeCounts, visibleFiles, sortedFiles,
-        gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState, isNew,
+        groupMembership, groupById, allFiles, tagCounts, typeCounts, sortedFiles,
+        gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
         compareMode, compareGridDims, comparableSelectionCount, openCompareView, exitCompareToSingle,
-        sheetSourceFiles, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
+        sheetSourceFiles, sheetSelectedSet, sheetStrip, onSheetStripScroll, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
         switchToSheet, switchToBrowse, toggleSheetView, toggleSheetSelect, selectAllSheetSource,
         clearSheetSelection, resetSheetLayout, sheetStepPage, exportContactSheet, sheetExportLabel, sheetExportPct,
         gridAreaEl, onGridScroll, tileGridPosition, rowHasBox, gridRowHeight, gridRowTemplate, gridTotalRows,
@@ -2565,7 +2754,7 @@
         moveOrCopySelection, stripMetadataForSelection, openSelectionInEditor, commitOpenInEditor,
         openFileContextMenu, handleContextAction, confirmFileDelete, commitFileDelete,
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
-        openViewer, backToGrid, stepViewer, ensureFileInfo,
+        openViewer, backToGrid, stepViewer,
         selectTab, addTab, closeTab, folderTree, selectFolder, subfolderEntries, loadSubfolders, otherFilesNote, previewSrc, gridThumbSrc,
         noteOf, canNote, showNoteField, saveNote, closeNote, commitNoteClear, onThumbLoad, noteDotStyle,
         undo, onSliderPointerDown, onSheetSliderPointerDown, toast, onImageLoad,
@@ -2699,7 +2888,7 @@
                 <div class="state-body tight">
                   <div class="mini-grid">
                     <div class="mini-cell" v-for="i in 4" :key="i">
-                      <img v-if="allFiles[i-1]" :src="fileUrl(allFiles[i-1].path)" />
+                      <img v-if="allFiles[i-1]" :src="gridThumbSrc(allFiles[i-1].path)" />
                     </div>
                   </div>
                   <div class="progress-row">
@@ -2770,7 +2959,7 @@
               <div class="tile-grid" :style="{ '--row-h': gridRowHeight + 'px', gridTemplateRows: gridRowTemplate }">
                 <template v-for="(entry, i) in renderedEntries" :key="entry.type === 'group' ? entry.group.id : entry.file.path">
 
-                  <div v-if="entry.type === 'file'" class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.file.path)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.file.path), new: isNew(entry.file) }"
+                  <div v-if="entry.type === 'file'" class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.file.path)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.file.path), new: state.newPaths.has(entry.file.path) }"
                        @click="onTileClick($event, entry.file.path)" @dblclick="openViewer(entry.file.path)"
                        @contextmenu="openFileContextMenu($event, entry.file.path)">
                     <div class="tile-thumb">
@@ -2781,7 +2970,7 @@
                       <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
                     </div>
                     <div v-else class="tile-name">
-                      <span v-if="isNew(entry.file)" class="new-flag">new</span>
+                      <span v-if="state.newPaths.has(entry.file.path)" class="new-flag">new</span>
                       <span v-else-if="entry.file.tags[0]" class="swatch" :style="{ background: tagMeta(entry.file.tags[0]).var }"></span>
                       <span class="fname">{{ entry.file.name }}</span>
                     </div>
@@ -2854,7 +3043,7 @@
 
         <!-- info strip -->
         <div class="info-strip" v-if="activeFile">
-          <div class="info-thumb"><img :src="previewSrc(activeFile.path)" @load="onImageLoad(activeFile, $event)" /></div>
+          <div class="info-thumb"><img :src="gridThumbSrc(activeFile.path)" /></div>
           <div class="info-main">
             <div class="info-head">
               <span class="info-name">{{ activeFile.name }}</span>
@@ -3148,10 +3337,12 @@
             <span>{{ sheetSourceFiles.length }} files · {{ activeTab.sheet.selected.length }} selected</span>
             <span class="push"><span class="sf-action" @click="selectAllSheetSource">Select all</span><span class="sf-action" @click="clearSheetSelection">Clear</span></span>
           </div>
-          <div class="sf-row">
-            <div class="sf-cell" v-for="f in sheetSourceFiles" :key="f.path" :class="{ selected: activeTab.sheet.selected.includes(f.path) }" @click="toggleSheetSelect($event, f.path)">
-              <div class="sf-thumb"><img :src="gridThumbSrc(f.path)" /></div>
-              <div class="sf-name">{{ f.name }}</div>
+          <div class="sf-row" @scroll="onSheetStripScroll">
+            <div class="sf-track" :style="sheetStrip.style">
+              <div class="sf-cell" v-for="f in sheetStrip.files" :key="f.path" :class="{ selected: sheetSelectedSet.has(f.path) }" @click="toggleSheetSelect($event, f.path)">
+                <div class="sf-thumb"><img :src="gridThumbSrc(f.path)" /></div>
+                <div class="sf-name">{{ f.name }}</div>
+              </div>
             </div>
           </div>
         </div>

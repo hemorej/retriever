@@ -16,6 +16,7 @@ const { parentPort } = require('worker_threads');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const { composeOrientation, readJpegOrientation, setJpegOrientation, rotateTiffByTag } = require('./exif-orientation');
 
@@ -74,12 +75,12 @@ function inspectTiff(filePath) {
   }
 }
 
-let tmpCounter = 0;
-
 function rotateOne(filePath, degrees) {
   if (![90, 180, 270].includes(degrees)) throw new Error('Rotation must be 90, 180 or 270°');
   const ext = path.extname(filePath).toLowerCase();
-  const tmp = path.join(os.tmpdir(), `retriever-rotate-${process.pid}-${++tmpCounter}${ext}`);
+  // Must be unique across workers, which share one pid: a clash would write one
+  // photo's pixels over another's.
+  const tmp = path.join(os.tmpdir(), `retriever-rotate-${crypto.randomUUID()}${ext}`);
   let method = 'pixels';
   try {
     if (ext === '.jpg' || ext === '.jpeg') {

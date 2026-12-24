@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('retriever', {
   getHomeDir: () => ipcRenderer.invoke('get-home-dir'),
   chooseFolder: () => ipcRenderer.invoke('choose-folder'),
-  watchFolder: (dir) => ipcRenderer.invoke('watch-folder', dir),
+  watchFolder: (rootDir, watchId) => ipcRenderer.invoke('watch-folder', { rootDir, watchId }),
   tagFile: (filePath, tagName) => ipcRenderer.invoke('tag-file', { filePath, tagName }),
   getTags: (filePath) => ipcRenderer.invoke('get-tags', filePath),
   getAllTags: () => ipcRenderer.invoke('get-all-tags'),
@@ -18,7 +18,8 @@ contextBridge.exposeInMainWorld('retriever', {
   setNote: (filePath, body, knownId, candidates) => ipcRenderer.invoke('set-note', { filePath, body, knownId, candidates }),
   getLostFiles: () => ipcRenderer.invoke('get-lost-files'),
   getFileInfo: (filePath) => ipcRenderer.invoke('get-file-info', filePath),
-  untagFile: (filePath, tagName) => ipcRenderer.invoke('untag-file', { filePath, tagName }),
+  getDimensions: (filePaths) => ipcRenderer.invoke('get-dimensions', filePaths),
+  tagFiles: (filePaths, action, tagName) => ipcRenderer.invoke('tag-files', { filePaths, action, tagName }),
   clearTags: (filePath) => ipcRenderer.invoke('clear-tags', filePath),
   revealInFinder: (filePath) => ipcRenderer.invoke('reveal-in-finder', filePath),
   openPrivacySettings: () => ipcRenderer.invoke('open-privacy-settings'),

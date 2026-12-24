@@ -501,7 +501,9 @@ body {
 .sf-head { height: 28px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 14px; font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); border-bottom: 1px solid var(--border-hairline); }
 .sf-head .push { margin-left: auto; display: flex; gap: 10px; }
 .sf-action { color: var(--accent-text); cursor: pointer; }
-.sf-row { flex: 1; display: flex; align-items: center; gap: 8px; padding: 0 14px; overflow-x: auto; }
+.sf-row { flex: 1; display: flex; align-items: center; padding: 0 14px; overflow-x: auto; }
+/* Cell width + gap must add up to SF_STRIDE in app.js. */
+.sf-track { flex: none; box-sizing: border-box; display: flex; gap: 8px; }
 .sf-cell { width: 96px; flex: none; display: flex; flex-direction: column; gap: 4px; cursor: pointer; }
 .sf-thumb { height: 66px; border-radius: 3px; background: var(--bg-well); box-sizing: border-box; padding: 3px; display: flex; align-items: center; justify-content: center; overflow: hidden; box-shadow: 0 0 0 1px #2a2a2c; }
 .sf-thumb img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }

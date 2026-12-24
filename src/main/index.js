@@ -13,7 +13,9 @@ const notes = require('./notes');
 const { createWatcher, ensureTracked } = require('./watcher');
 const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
-const { hashFile, statAsync } = require('./hash');
+const { hashFile, statAsync, missingPaths } = require('./hash');
+const { mapLimit } = require('./limit');
+const { readDimensions } = require('./dimensions');
 const thumbnails = require('./thumbnails');
 const PDFDocument = require('pdfkit');
 
@@ -33,6 +35,7 @@ let sessionPath;
 
 const EXTERNAL_EDITOR_APP = '/Applications/Affinity Photo 2.app';
 const PREVIEW_MAX_DIMENSION = 2000;
+const MAX_TRACKING = 4; // files hashed at once when tagging or grouping a selection
 
 // Same "-2, -3, …" collision scheme as duplicate-file, generalized to an
 // arbitrary destination directory (move/copy land files there, possibly
@@ -100,6 +103,29 @@ function queueNoteSave(save) {
   return result;
 }
 
+// Session saves are written one at a time, skipping to the newest, and swapped
+// into place so that session.json is never half-written.
+let nextSession = null;
+let sessionWrite = null;
+function saveSession(session) {
+  nextSession = session;
+  if (!sessionWrite) sessionWrite = writeSessions().finally(() => { sessionWrite = null; });
+  return sessionWrite;
+}
+async function writeSessions() {
+  while (nextSession) {
+    const json = JSON.stringify(nextSession);
+    nextSession = null;
+    try {
+      await fs.promises.writeFile(`${sessionPath}.tmp`, json);
+      await fs.promises.rename(`${sessionPath}.tmp`, sessionPath);
+    } catch (err) {
+      // Non-critical — worst case is losing tab restore on next launch.
+      console.error('[session] save failed', err);
+    }
+  }
+}
+
 // Tells the renderer which of `candidates` share a newly created note.
 async function reportNoteCopies(noteId, candidates) {
   for (const filePath of candidates) {
@@ -111,13 +137,15 @@ async function reportNoteCopies(noteId, candidates) {
   }
 }
 
-function startWatching(rootDir) {
+// `watchId` comes back on every event of this watch, so that the renderer can
+// tell them from late ones of the folder it was showing before.
+function startWatching(rootDir, watchId) {
   if (watcher) watcher.close();
   watchedRoot = rootDir;
   watcher = createWatcher({
     rootDir,
     database,
-    onEvent: sendFsEvent,
+    onEvent: (event) => sendFsEvent({ ...event, watchId }),
   });
 }
 
@@ -125,7 +153,8 @@ function startWatching(rootDir) {
 // ---- application menu ----
 // The File menu mirrors the grid/viewer toolbar. The renderer owns the
 // selection state, so it pushes a small `menuState` snapshot here
-// ('set-menu-state') and we rebuild the menu with matching enabled flags;
+// ('set-menu-state', counts capped at what matters here) and we rebuild the
+// menu with matching enabled flags;
 // clicks go back as a 'menu-action' IPC message. Items show their shortcut
 // via registerAccelerator:false — the renderer's own keydown handler stays
 // the single place shortcuts are actually handled.
@@ -244,6 +273,7 @@ app.whenReady().then(() => {
   createWindow();
 
   ipcMain.on('set-menu-state', (_event, next) => {
+    if (Object.keys(next).every((k) => next[k] === menuState[k])) return;
     menuState = { ...menuState, ...next };
     if (process.platform === 'darwin') buildAppMenu();
   });
@@ -253,15 +283,10 @@ app.whenReady().then(() => {
       properties: ['openDirectory'],
     });
     if (result.canceled || result.filePaths.length === 0) return null;
-    const rootDir = result.filePaths[0];
-    startWatching(rootDir);
-    return rootDir;
+    return result.filePaths[0];
   });
 
-  ipcMain.handle('watch-folder', (_event, rootDir) => {
-    startWatching(rootDir);
-    return rootDir;
-  });
+  ipcMain.handle('watch-folder', (_event, { rootDir, watchId }) => startWatching(rootDir, watchId));
 
   ipcMain.handle('tag-file', async (_event, { filePath, tagName }) => {
     const row = await ensureTracked(database, filePath);
@@ -269,11 +294,30 @@ app.whenReady().then(() => {
     return { fileId: row.id, hash: row.hash, tags: db.getTagsForFile(database, row.id) };
   });
 
-  ipcMain.handle('untag-file', (_event, { filePath, tagName }) => {
-    const row = db.getByPath(database, filePath);
-    if (!row) return { tags: [] };
-    db.removeTag(database, row.id, tagName);
-    return { tags: db.getTagsForFile(database, row.id) };
+  // Tags a whole selection at once: `action` is 'set' (replacing any other tag),
+  // 'remove' or 'clear'. Files can fail individually, e.g. when they vanished:
+  // resolves with { done: [{ filePath, tags }], failed: [{ filePath, error }] }.
+  ipcMain.handle('tag-files', async (_event, { filePaths, action, tagName }) => {
+    const failed = [];
+    const rows = await mapLimit(filePaths, MAX_TRACKING, async (filePath) => {
+      try {
+        return action === 'set' ? await ensureTracked(database, filePath) : db.getByPath(database, filePath);
+      } catch (err) {
+        failed.push({ filePath, error: err.message });
+        return null;
+      }
+    });
+    const failedPaths = new Set(failed.map((f) => f.filePath));
+    const done = database.transaction(() => filePaths.flatMap((filePath, i) => {
+      if (failedPaths.has(filePath)) return [];
+      const row = rows[i];
+      if (!row) return [{ filePath, tags: [] }]; // untracked, so it has no tags to take away
+      if (action === 'set') db.setTag(database, row.id, tagName);
+      else if (action === 'remove') db.removeTag(database, row.id, tagName);
+      else db.clearTags(database, row.id);
+      return [{ filePath, tags: db.getTagsForFile(database, row.id) }];
+    }))();
+    return { done, failed };
   });
 
   ipcMain.handle('get-tags', (_event, filePath) => {
@@ -287,18 +331,16 @@ app.whenReady().then(() => {
   // Bulk tag lookup for renderer startup hydration — { path: [tagNames] }.
   ipcMain.handle('get-all-tags', () => db.getAllFileTags(database));
 
-  ipcMain.handle('create-group', async (_event, { name, filePaths }) => {
-    const ids = [];
-    for (const p of filePaths) ids.push((await ensureTracked(database, p)).id);
-    return db.createGroup(database, name, ids);
-  });
+  const trackAll = async (filePaths) =>
+    (await mapLimit(filePaths, MAX_TRACKING, (p) => ensureTracked(database, p))).map((row) => row.id);
+
+  ipcMain.handle('create-group', async (_event, { name, filePaths }) =>
+    db.createGroup(database, name, await trackAll(filePaths)));
 
   ipcMain.handle('delete-group', (_event, groupId) => db.deleteGroup(database, groupId));
 
   ipcMain.handle('add-to-group', async (_event, { groupId, filePaths }) => {
-    const ids = [];
-    for (const p of filePaths) ids.push((await ensureTracked(database, p)).id);
-    db.addGroupMembers(database, groupId, ids);
+    db.addGroupMembers(database, groupId, await trackAll(filePaths));
   });
 
   ipcMain.handle('remove-from-group', (_event, { groupId, filePaths }) => {
@@ -334,6 +376,9 @@ app.whenReady().then(() => {
       return null;
     }
   });
+
+  // Displayed size of each image as { w, h } (null if unknown), in order.
+  ipcMain.handle('get-dimensions', (_event, filePaths) => mapLimit(filePaths, 8, readDimensions));
 
   ipcMain.handle('clear-tags', (_event, filePath) => {
     const row = db.getByPath(database, filePath);
@@ -401,8 +446,12 @@ app.whenReady().then(() => {
   // Which of these files would collide with something already in destDir.
   // A move onto a file's own folder is a no-op, not a conflict; a copy there
   // just makes a numbered duplicate (see transferFiles), so neither is listed.
-  ipcMain.handle('find-transfer-conflicts', (_event, { filePaths, destDir }) =>
-    filePaths.filter((p) => path.dirname(p) !== destDir && fs.existsSync(path.join(destDir, path.basename(p)))));
+  ipcMain.handle('find-transfer-conflicts', async (_event, { filePaths, destDir }) => {
+    const targetOf = (p) => path.join(destDir, path.basename(p));
+    const moving = filePaths.filter((p) => path.dirname(p) !== destDir);
+    const free = new Set(await missingPaths(moving.map(targetOf)));
+    return moving.filter((p) => !free.has(targetOf(p)));
+  });
 
   // `resolutions` maps a source path to 'replace' | 'skip' | 'keep' for files
   // that collide at the destination (see find-transfer-conflicts); anything
@@ -483,22 +532,25 @@ app.whenReady().then(() => {
 
   // Identity is the content hash, so after the app rewrites a file its tracked
   // row and its note must follow the new bytes, or tags, groups and notes come
-  // loose.
+  // loose. Resolves with the file's new mtime.
   async function rehash(filePath) {
+    let mtimeMs;
     try {
-      const { size, mtimeMs } = await statAsync(filePath);
+      let size;
+      ({ size, mtimeMs } = await statAsync(filePath));
       const row = db.getByPath(database, filePath);
       if (row) db.updateContent(database, row.id, await hashFile(filePath), size, mtimeMs);
       await notes.resolveNote(database, filePath, size, mtimeMs);
     } catch (err) {
       console.error('[rehash] failed for', filePath, err);
     }
+    return mtimeMs;
   }
 
   // Writes pending rotations to disk losslessly (see rotate-worker.js).
   ipcMain.handle('rotate-files', async (_event, items) => {
     const results = await rotateFiles(items);
-    for (const r of results) if (r.ok) await rehash(r.filePath);
+    await mapLimit(results.filter((r) => r.ok), 4, async (r) => { r.mtimeMs = await rehash(r.filePath); });
     return results;
   });
 
@@ -627,7 +679,7 @@ app.whenReady().then(() => {
     let resolved = 0;
     sendProgress({ stage: 'images', loaded: 0, total: uniquePaths.length });
     await Promise.all(uniquePaths.map(async (p) => {
-      const thumb = await thumbnails.getThumbnailPath(p, { maxDimension: exportMaxDimension, quality: exportQuality });
+      const thumb = await thumbnails.getThumbnailPath(p, { maxDimension: exportMaxDimension, quality: exportQuality, background: true });
       thumbByPath.set(p, thumb || p);
       resolved += 1;
       sendProgress({ stage: 'images', loaded: resolved, total: uniquePaths.length });
@@ -710,20 +762,15 @@ app.whenReady().then(() => {
       return null;
     }
   });
-  ipcMain.handle('save-session', async (_event, session) => {
-    try {
-      await fs.promises.writeFile(sessionPath, JSON.stringify(session));
-    } catch {
-      // Non-critical — worst case is losing tab restore on next launch.
-    }
-  });
+  ipcMain.handle('save-session', (_event, session) => saveSession(session));
 });
 
-// A note typed right up to ⌘Q is sent as the window closes; let it reach the db.
+// A note typed right up to ⌘Q is sent as the window closes, and so is the
+// session; let them reach the disk.
 app.on('will-quit', (event) => {
-  if (!pendingNoteSaves) return;
+  if (!pendingNoteSaves && !sessionWrite) return;
   event.preventDefault();
-  noteQueue.then(() => app.quit());
+  Promise.all([noteQueue, sessionWrite]).then(() => app.quit());
 });
 
 app.on('window-all-closed', () => {

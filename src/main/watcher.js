@@ -2,7 +2,8 @@ const fs = require('fs');
 const chokidar = require('chokidar');
 const db = require('./db');
 const notes = require('./notes');
-const { hashFile, statAsync } = require('./hash');
+const { hashFile, statAsync, missingPaths } = require('./hash');
+const { createLimiter } = require('./limit');
 
 const DOTFILE = /(^|[/\\])\../;
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff']);
@@ -49,16 +50,12 @@ const MAX_CONCURRENT_HASHES = 4;
 // never hold up the hashes that 'ready' waits for.
 const MAX_CONCURRENT_NOTE_HASHES = 2;
 
-function createLimiter(max) {
-  let active = 0;
-  const queue = [];
-  const next = () => {
-    if (active >= max || !queue.length) return;
-    active += 1;
-    const { fn, resolve, reject } = queue.shift();
-    fn().then(resolve, reject).finally(() => { active -= 1; next(); });
-  };
-  return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); next(); });
+// Whether filePath is on an external drive or network share that isn't mounted.
+// Its files aren't gone, so they must keep their paths: marking them lost means
+// hashing every one of them again when the drive returns.
+function isUnmounted(filePath) {
+  const mount = /^\/Volumes\/[^/]+/.exec(filePath);
+  return !!mount && !fs.existsSync(mount[0]);
 }
 
 function createWatcher({ rootDir, database, onEvent: emit }) {
@@ -105,7 +102,15 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   // At add time nothing is lost yet, so the new path is reported as a plain
   // untracked file; remember such adds briefly so handleUnlink can pair them.
   const RECENT_ADD_MS = 30000;
-  const recentAdds = new Map(); // filePath -> { size, mtimeMs, at }
+  const recentAdds = new Map(); // filePath -> { size, mtimeMs, at }, oldest first
+  // Runs for every file of a scan, so it stops at the first entry still fresh.
+  function expireRecentAdds() {
+    const cutoff = Date.now() - RECENT_ADD_MS;
+    for (const [p, r] of recentAdds) {
+      if (r.at >= cutoff) break;
+      recentAdds.delete(p);
+    }
+  }
 
   const origClose = watcher.close.bind(watcher);
   watcher.close = () => { closed = true; return origClose(); };
@@ -147,20 +152,27 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     // 'added' is merely late.
     while (pending.size && !closed) await Promise.allSettled([...pending]);
     if (closed) return;
-    try { reconcileMissing(); notes.pruneMissing(database, rootDir); } catch (err) { console.error('[watcher] reconcile failed', err); }
+    try {
+      await reconcileMissing();
+      await notes.pruneMissing(database, rootDir);
+    } catch (err) { console.error('[watcher] reconcile failed', err); }
     onEvent({ type: 'ready' });
   });
 
   // Tracked rows under rootDir whose file is gone but whose unlink we never
   // saw (missed/coalesced fs event): mark them lost so they stop shadowing.
-  function reconcileMissing() {
+  async function reconcileMissing() {
+    if (isUnmounted(rootDir)) return;
     const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
-    for (const row of db.getTrackedUnder(database, prefix)) {
-      if (!fs.existsSync(row.path)) {
-        lastKnownPath.set(row.id, row.path);
-        db.markLost(database, row.path);
-        onEvent({ type: 'lost', filePath: row.path, fileId: row.id });
-      }
+    const rows = db.getTrackedUnder(database, prefix);
+    const missing = await missingPaths(rows.map((row) => row.path));
+    if (closed || isUnmounted(rootDir)) return;
+    for (const filePath of missing) {
+      const row = db.getByPath(database, filePath);
+      if (!row || fs.existsSync(filePath)) continue; // moved on, or back again, while we were checking
+      lastKnownPath.set(row.id, filePath);
+      db.markLost(database, filePath);
+      onEvent({ type: 'lost', filePath, fileId: row.id });
     }
   }
 
@@ -195,15 +207,16 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       }
     }
 
-    const now = Date.now();
-    for (const [p, r] of recentAdds) if (now - r.at > RECENT_ADD_MS) recentAdds.delete(p);
-    recentAdds.set(filePath, { size, mtimeMs, at: now });
+    expireRecentAdds();
+    recentAdds.delete(filePath); // re-adding moves it to the end
+    recentAdds.set(filePath, { size, mtimeMs, at: Date.now() });
     onEvent({ type: 'added', filePath, size, mtimeMs, tracked: false, ...noteFields(filePath, size, mtimeMs) });
   }
 
   // Unlink-after-add half of a rename: find a just-reported untracked file with
   // the same content and re-attach the lost row (and its tags) to it.
   async function rematchRecentAdd(row, oldPath) {
+    expireRecentAdds();
     for (const [newPath, r] of recentAdds) {
       if (r.size !== row.size || newPath === oldPath) continue;
       let hash;
@@ -244,7 +257,9 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     // Delayed so that an editor's delete-and-rewrite save keeps its note.
     setTimeout(() => notes.forgetIfDeleted(database, rootDir, filePath), 5000);
     const row = db.getByPath(database, filePath);
-    if (row) {
+    if (row && isUnmounted(filePath)) {
+      onEvent({ type: 'lost', filePath, fileId: row.id }); // unavailable, but still tracked here
+    } else if (row) {
       lastKnownPath.set(row.id, filePath);
       db.markLost(database, filePath);
       onEvent({ type: 'lost', filePath, fileId: row.id });

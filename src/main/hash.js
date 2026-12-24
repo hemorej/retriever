@@ -1,5 +1,6 @@
 const fs = require('fs');
 const { createXXHash64 } = require('hash-wasm');
+const { mapLimit } = require('./limit');
 
 // Identity hashing, not security — xxhash64 (hex string) streamed over the
 // whole file.
@@ -32,4 +33,14 @@ async function statAsync(filePath) {
   return { size: st.size, mtimeMs: Math.round(st.mtimeMs) };
 }
 
-module.exports = { hashFile, statSync, statAsync };
+// The paths that no longer exist, in order. One that merely can't be reached
+// (permissions, a stalled network share) doesn't count as missing.
+async function missingPaths(paths) {
+  const gone = await mapLimit(paths, 16, (p) => fs.promises.stat(p).then(
+    () => false,
+    (err) => err.code === 'ENOENT' || err.code === 'ENOTDIR',
+  ));
+  return paths.filter((_, i) => gone[i]);
+}
+
+module.exports = { hashFile, statSync, statAsync, missingPaths };
