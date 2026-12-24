@@ -687,6 +687,7 @@
         subfoldersCache: reactive(new Map()),
         imagePreviews: reactive(new Map()),
         gridThumbs: reactive(new Map()),
+        staleThumbs: reactive(new Set()), // paths whose gridThumbs entry is out of date
         viewMode: 'grid',
         comparePaths: reactive([]),
         thumbSize: 140,
@@ -967,6 +968,7 @@
           if (seededPaths && seededPaths.has(evt.filePath)) {
             confirmedPaths.add(evt.filePath);
             if (already) {
+              if (already.mtimeMs !== evt.mtimeMs) onFileChanged(evt.filePath); // edited while unwatched
               already.size = evt.size;
               already.mtimeMs = evt.mtimeMs;
               setFileNote(evt.filePath, evt.noteId, evt.note);
@@ -982,11 +984,14 @@
             info: null, dims: null, size: evt.size, mtimeMs: evt.mtimeMs,
           });
           setFileNote(evt.filePath, evt.noteId, evt.note);
-          if (!scanning) fresh.push(evt.filePath);
+          if (!scanning) {
+            fresh.push(evt.filePath);
+            if (state.gridThumbs.has(evt.filePath)) onFileChanged(evt.filePath); // replaced
+          }
           counts.added += 1;
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
-          if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; }
+          if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; onFileChanged(evt.filePath); }
         } else if (evt.type === 'note') {
           setFileNote(evt.filePath, evt.noteId, evt.note);
         } else if (evt.type === 'removed') {
@@ -1488,6 +1493,7 @@
       // One save at a time: until it finishes the rotations still look pending,
       // and saving them again would rotate the files twice.
       let savingRotations = false;
+      const savingPaths = new Set();
       async function saveRotationsToDisk() {
         if (savingRotations) { toast('Still saving the last rotation…', 'notice'); return; }
         const items = [...state.selection]
@@ -1495,17 +1501,20 @@
           .map((p) => ({ filePath: p, degrees: state.rotations[p] }));
         if (!items.length) { toast('No pending rotations to save — rotate with [ ] first.', 'notice'); return; }
         savingRotations = true;
+        for (const i of items) savingPaths.add(i.filePath);
         try {
           await writeRotations(items);
         } catch (e) {
           toast(e.message, 'error');
         } finally {
           savingRotations = false;
+          savingPaths.clear();
         }
       }
       async function writeRotations(items) {
         const degrees = new Map(items.map((i) => [i.filePath, i.degrees]));
         const results = await window.retriever.rotateFiles(items);
+        for (const r of results) if (r.ok) rotatedMtimes.set(r.filePath, r.mtimeMs);
         const rotated = results.filter((x) => x.ok).map((x) => x.filePath);
         await eachLimit(rotated, 8, async (p) => {
           const rev = (state.fileRev[p] || 0) + 1;
@@ -1521,7 +1530,8 @@
           } catch { /* shown again from disk on demand */ }
           state.fileRev[p] = rev;
           state.gridThumbs.set(p, thumbUrl);
-          if (preview) state.imagePreviews.set(p, preview); else state.imagePreviews.delete(p);
+          dropPreview(p);
+          if (preview) setPreview(p, preview);
           const f = state.files.get(p);
           if (f) { f.dims = null; f.info = null; }
           // Whatever was turned further while saving stays pending.
@@ -2117,6 +2127,7 @@
         tab.folderFilter = state.folderFilter;
         snapshotCurrentTab(tab); // activateTab restores expansion from the tab
         tabSnapshots.delete(tab.rootDir);
+        state.gridThumbs.clear();
         toast('Rescanning folder…', 'notice');
         await activateTab(tab);
       }
@@ -2307,34 +2318,103 @@
       // TIFF can't be decoded by Chromium's <img> tag, so those need a
       // pre-rendered preview from main (see get-image-preview); everything
       // else still loads straight from disk via fileUrl().
+      // Each preview is several MB, so only the last few used are kept: enough
+      // for a full comparison plus neighbours in the viewer.
+      const MAX_PREVIEWS = 10;
+      const previewUse = new Map(); // path -> when it was last rendered
+      let previewClock = 0;
+      const previewLoads = new Map(); // path -> token of the load in progress
       async function loadImagePreview(p) {
-        if (state.imagePreviews.has(p)) return;
-        state.imagePreviews.set(p, null); // in-flight marker
-        try {
-          state.imagePreviews.set(p, await window.retriever.getImagePreview(p));
-        } catch {
-          state.imagePreviews.set(p, '');
+        if (previewLoads.has(p)) return;
+        const token = {};
+        previewLoads.set(p, token);
+        const url = await window.retriever.getImagePreview(p).catch(() => '');
+        if (previewLoads.get(p) !== token) return; // superseded, see dropPreview
+        previewLoads.delete(p);
+        setPreview(p, url);
+      }
+      function setPreview(p, url) {
+        previewUse.set(p, ++previewClock);
+        state.imagePreviews.set(p, url);
+        while (state.imagePreviews.size > MAX_PREVIEWS) {
+          let oldest = null;
+          for (const q of state.imagePreviews.keys()) {
+            if (oldest === null || (previewUse.get(q) || 0) < (previewUse.get(oldest) || 0)) oldest = q;
+          }
+          dropPreview(oldest);
         }
+      }
+      function dropPreview(p) {
+        previewLoads.delete(p);
+        previewUse.delete(p);
+        state.imagePreviews.delete(p);
       }
       function previewSrc(p) {
         if (!p || !isTiffPath(p)) return fileUrl(p) + (state.fileRev[p] ? '?r=' + state.fileRev[p] : '');
         const cached = state.imagePreviews.get(p);
-        if (cached) return cached;
         if (cached === undefined) loadImagePreview(p);
-        return '';
+        else previewUse.set(p, ++previewClock);
+        return cached || '';
       }
 
       // Small, disk-cached, downscaled thumbnail for grid tiles specifically
       // (see get-thumbnail in main/index.js) — unlike previewSrc above, this
       // never hands the grid a full-resolution file:// URL, TIFF or not.
-      function loadGridThumb(p) {
-        if (state.gridThumbs.has(p)) return;
-        state.gridThumbs.set(p, null); // in-flight marker
-        window.retriever.getThumbnail(p).then((thumbPath) => {
-          state.gridThumbs.set(p, thumbPath ? fileUrl(thumbPath) : '');
-        }).catch(() => {
-          state.gridThumbs.set(p, '');
-        });
+      // Requests wait here rather than in main, and the most recently rendered
+      // go first: after a fast scroll, the tiles on screen don't queue behind
+      // everything that was scrolled past.
+      const MAX_THUMB_REQUESTS = 8;
+      const thumbBatches = []; // one per render, newest last: { paths, next }
+      const thumbWanted = new Map(); // path -> the last batch that asked for it
+      const thumbLoading = new Set();
+      let openBatch = null; // the one the current render is filling
+      function requestGridThumb(p) {
+        if (thumbLoading.has(p)) return;
+        if (!openBatch) {
+          openBatch = { paths: [], next: 0 };
+          thumbBatches.push(openBatch);
+          queueMicrotask(() => { openBatch = null; pumpThumbs(); });
+        }
+        openBatch.paths.push(p);
+        thumbWanted.set(p, openBatch);
+      }
+      function pumpThumbs() {
+        while (thumbLoading.size < MAX_THUMB_REQUESTS && thumbBatches.length) {
+          const batch = thumbBatches[thumbBatches.length - 1];
+          if (batch.next >= batch.paths.length) { thumbBatches.pop(); continue; }
+          const p = batch.paths[batch.next++];
+          if (thumbWanted.get(p) === batch) loadGridThumb(p);
+        }
+      }
+      async function loadGridThumb(p) {
+        thumbWanted.delete(p);
+        thumbLoading.add(p);
+        state.staleThumbs.delete(p);
+        const thumbPath = await window.retriever.getThumbnail(p).catch(() => null);
+        thumbLoading.delete(p);
+        state.gridThumbs.set(p, thumbPath ? fileUrl(thumbPath) : '');
+        if (state.staleThumbs.has(p)) requestGridThumb(p); // changed again meanwhile
+        pumpThumbs();
+      }
+      // Called when a file's content changed outside the app: its thumbnail is
+      // replaced once the new one is ready, its large versions right away.
+      function refreshImage(p) {
+        state.staleThumbs.add(p);
+        dropPreview(p);
+        state.fileRev[p] = (state.fileRev[p] || 0) + 1;
+        const f = state.files.get(p);
+        if (f) { f.info = null; f.dims = null; }
+      }
+      const refreshTimers = new Map(); // path -> timer, so a file being written is refreshed once
+      const rotatedMtimes = new Map(); // path -> mtime of our own rotation, already on screen
+      function onFileChanged(p) {
+        clearTimeout(refreshTimers.get(p));
+        refreshTimers.set(p, setTimeout(() => {
+          refreshTimers.delete(p);
+          const f = state.files.get(p);
+          if (savingPaths.has(p) || (f && rotatedMtimes.get(p) === f.mtimeMs)) return;
+          refreshImage(p);
+        }, 400));
       }
       // Also used by the viewer's filmstrip cells — those must stay on the
       // cheap, cached thumbnail path, not previewSrc/get-image-preview, which
@@ -2343,9 +2423,8 @@
       function gridThumbSrc(p) {
         if (!p) return '';
         const cached = state.gridThumbs.get(p);
-        if (cached) return cached;
-        if (cached === undefined) loadGridThumb(p);
-        return '';
+        if (cached === undefined || state.staleThumbs.has(p)) requestGridThumb(p);
+        return cached || '';
       }
 
       // ---------- undo ----------

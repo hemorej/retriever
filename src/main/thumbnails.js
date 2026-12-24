@@ -5,7 +5,8 @@ const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 
 const THUMB_MAX_DIMENSION = 440; // covers the 220px tile-size slider max at 2x for retina
-const PRUNE_MAX_AGE_MS = 60 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PRUNE_MAX_AGE_MS = 60 * DAY_MS; // since last use, see touch()
 const POOL_SIZE = Math.min(4, Math.max(1, os.cpus().length));
 
 let cacheDir = null;
@@ -34,6 +35,19 @@ function prunePastAge() {
   }).catch(() => {});
 }
 
+// Whether the thumbnail at dest exists. Using one refreshes its mtime, at most
+// once a day, so that pruning only removes those nobody looks at any more.
+async function touch(dest) {
+  try {
+    const { mtimeMs } = await fs.promises.stat(dest);
+    const now = new Date();
+    if (now - mtimeMs > DAY_MS) fs.promises.utimes(dest, now, now).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function initThumbnailCache(userDataDir) {
   cacheDir = path.join(userDataDir, 'thumbnails');
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -49,6 +63,7 @@ function initThumbnailCache(userDataDir) {
 
 const pool = []; // { worker, busy, currentJobId }
 const jobQueue = []; // { id, src, dest, maxDimension, quality?, format? } — FIFO; previews jump to the front
+const backgroundQueue = []; // contact-sheet exports; runs when jobQueue is empty
 const jobCallbacks = new Map(); // id -> { resolve, reject }
 const pending = new Map(); // cacheKey -> in-flight/queued Promise<string|null>
 let jobIdCounter = 0;
@@ -77,14 +92,14 @@ function spawnWorker() {
 }
 
 function pump() {
-  if (jobQueue.length === 0) return;
+  if (jobQueue.length === 0 && backgroundQueue.length === 0) return;
   let entry = pool.find((e) => !e.busy);
   if (!entry) {
     if (pool.length >= POOL_SIZE) return;
     entry = spawnWorker();
     pool.push(entry);
   }
-  const job = jobQueue.shift();
+  const job = jobQueue.shift() || backgroundQueue.shift();
   entry.busy = true;
   entry.currentJobId = job.id;
   entry.worker.postMessage(job);
@@ -102,8 +117,9 @@ function shutdownThumbnailWorkers() {
 // `maxDimension`/`quality` default to the grid tile's own settings — the PDF
 // export (main/index.js) passes a larger, per-sheet size instead, which
 // lands under its own cache key (see cacheKeyFor) rather than colliding with
-// or overwriting the grid's cached 440px copy of the same file.
-async function getThumbnailPath(filePath, { maxDimension = THUMB_MAX_DIMENSION, quality = 'normal' } = {}) {
+// or overwriting the grid's cached 440px copy of the same file. Such a batch
+// should also set `background`, to stay behind what the grid is waiting for.
+async function getThumbnailPath(filePath, { maxDimension = THUMB_MAX_DIMENSION, quality = 'normal', background = false } = {}) {
   let st;
   try {
     st = await fs.promises.stat(filePath);
@@ -115,8 +131,13 @@ async function getThumbnailPath(filePath, { maxDimension = THUMB_MAX_DIMENSION, 
 
   // Everything below up to pending.set() runs synchronously, so two
   // concurrent calls for the same key can't both miss `pending`.
-  if (await fs.promises.access(dest).then(() => true, () => false)) return dest;
-  if (pending.has(key)) return pending.get(key);
+  if (await touch(dest)) return dest;
+  if (pending.has(key)) {
+    // The grid now wants something an export had queued.
+    const i = background ? -1 : backgroundQueue.findIndex((job) => job.dest === dest);
+    if (i !== -1) jobQueue.push(...backgroundQueue.splice(i, 1));
+    return pending.get(key);
+  }
 
   const id = ++jobIdCounter;
   const promise = new Promise((resolve) => {
@@ -127,7 +148,7 @@ async function getThumbnailPath(filePath, { maxDimension = THUMB_MAX_DIMENSION, 
   }).finally(() => pending.delete(key));
 
   pending.set(key, promise);
-  jobQueue.push({ id, src: filePath, dest, maxDimension, quality });
+  (background ? backgroundQueue : jobQueue).push({ id, src: filePath, dest, maxDimension, quality });
   pump();
 
   return promise;

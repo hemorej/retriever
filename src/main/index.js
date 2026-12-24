@@ -657,7 +657,7 @@ app.whenReady().then(() => {
     let resolved = 0;
     sendProgress({ stage: 'images', loaded: 0, total: uniquePaths.length });
     await Promise.all(uniquePaths.map(async (p) => {
-      const thumb = await thumbnails.getThumbnailPath(p, { maxDimension: exportMaxDimension, quality: exportQuality });
+      const thumb = await thumbnails.getThumbnailPath(p, { maxDimension: exportMaxDimension, quality: exportQuality, background: true });
       thumbByPath.set(p, thumb || p);
       resolved += 1;
       sendProgress({ stage: 'images', loaded: resolved, total: uniquePaths.length });
