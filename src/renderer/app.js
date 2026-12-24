@@ -860,6 +860,17 @@
           state.groups = [];
         }
       }
+      // sqlite can reuse a deleted group's id, so no tab may keep it expanded.
+      function forgetExpansion(gid) {
+        state.expandedGroups.delete(gid);
+        for (const t of state.tabs) if (t.expandedGroups) t.expandedGroups = t.expandedGroups.filter((id) => id !== gid);
+      }
+      async function reloadGroups() {
+        const before = state.groups.map((g) => g.id);
+        await hydrateGroups();
+        const kept = new Set(state.groups.map((g) => g.id));
+        for (const id of before) if (!kept.has(id)) forgetExpansion(id);
+      }
 
       // ---------- notes ----------
       function noteOf(p) {
@@ -999,6 +1010,8 @@
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
           if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; onFileChanged(evt.filePath); }
+        } else if (evt.type === 'groups') {
+          reloadGroups();
         } else if (evt.type === 'note') {
           setFileNote(evt.filePath, evt.noteId, evt.note);
         } else if (evt.type === 'removed') {
@@ -1568,9 +1581,8 @@
       }
       function ungroup(gid) {
         const i = state.groups.findIndex((g) => g.id === gid);
-        if (i !== -1) { state.expandedGroups.delete(gid); state.groups.splice(i, 1); }
-        // sqlite can reuse a deleted group's id, so no tab may keep it expanded.
-        for (const t of state.tabs) if (t.expandedGroups) t.expandedGroups = t.expandedGroups.filter((id) => id !== gid);
+        if (i !== -1) state.groups.splice(i, 1);
+        forgetExpansion(gid);
         window.retriever.deleteGroup(gid).catch((e) => toast(e.message, 'error'));
       }
       function toggleExpand(gid) {
