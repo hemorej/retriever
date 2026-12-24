@@ -428,14 +428,14 @@
           <div class="fp-section">
             <div class="fp-section-label">Other</div>
             <div>
-              <div class="fp-check-row compact" @click="filters.groupedOnly = !filters.groupedOnly">
-                <span class="checkbox" :class="{ checked: filters.groupedOnly }">✓</span>Grouped items only
+              <div class="fp-check-row compact" @click="filters.groupState = filters.groupState === 'grouped' ? '' : 'grouped'">
+                <span class="checkbox" :class="{ checked: filters.groupState === 'grouped' }">✓</span>Grouped items only
               </div>
               <div class="fp-check-row compact" @click="filters.hasGps = !filters.hasGps">
                 <span class="checkbox" :class="{ checked: filters.hasGps }">✓</span>Has GPS metadata
               </div>
-              <div class="fp-check-row compact" @click="filters.untaggedOnly = !filters.untaggedOnly">
-                <span class="checkbox" :class="{ checked: filters.untaggedOnly }">✓</span>Untagged only
+              <div class="fp-check-row compact" @click="filters.tagState = filters.tagState === 'untagged' ? '' : 'untagged'; if (filters.tagState) filters.tags.clear()">
+                <span class="checkbox" :class="{ checked: filters.tagState === 'untagged' }">✓</span>Untagged only
               </div>
               <div class="fp-check-row compact" @click="filters.includeSubfolders = !filters.includeSubfolders">
                 <span class="checkbox" :class="{ checked: filters.includeSubfolders }">✓</span>Include subfolders
@@ -707,7 +707,7 @@
         filterPanelOpen: false,
         filters: reactive({
           tags: new Set(), tagMatch: 'any', types: new Set(),
-          minRes: '', maxRes: '', groupedOnly: false, hasGps: false, untaggedOnly: false, includeSubfolders: false,
+          minRes: '', maxRes: '', groupState: '', hasGps: false, tagState: '', includeSubfolders: false,
         }),
         contextMenu: reactive({ open: false, x: 0, y: 0, targetPath: null, isGroup: false, groupId: null }),
         folderContextMenu: reactive({ open: false, x: 0, y: 0, targetPath: null }),
@@ -1162,6 +1162,32 @@
         for (const f of folderFiles.value) for (const t of f.tags) if (c[t] !== undefined) c[t] += 1;
         return c;
       });
+      const taggedCount = computed(() => folderFiles.value.reduce((n, f) => n + (f.tags.length ? 1 : 0), 0));
+      const tagStateRows = computed(() => [
+        { name: 'tagged', count: taggedCount.value },
+        { name: 'untagged', count: folderFiles.value.length - taggedCount.value },
+      ]);
+      // "untagged" and a specific tag can't both match, so the last one picked wins.
+      const toggleTagState = (name) => {
+        state.filters.tagState = state.filters.tagState === name ? '' : name;
+        if (state.filters.tagState === 'untagged') state.filters.tags.clear();
+      };
+      watch(() => state.filters.tags.size, (n) => {
+        if (n && state.filters.tagState === 'untagged') state.filters.tagState = '';
+      });
+      // "grouped" counts groups (one tile each), "ungrouped" counts images.
+      const groupStateRows = computed(() => {
+        const groups = new Set();
+        let ungrouped = 0;
+        for (const f of folderFiles.value) {
+          const gid = groupMembership.value.get(f.path);
+          if (gid) groups.add(gid); else ungrouped += 1;
+        }
+        return [{ name: 'grouped', count: groups.size }, { name: 'ungrouped', count: ungrouped }];
+      });
+      const toggleGroupState = (name) => {
+        state.filters.groupState = state.filters.groupState === name ? '' : name;
+      };
       const typeCounts = computed(() => {
         const c = {};
         for (const f of folderFiles.value) { const e = extname(f.path); if (e) c[e] = (c[e] || 0) + 1; }
@@ -1208,8 +1234,14 @@
             ? [...state.filters.tags].every((t) => f.tags.includes(t))
             : [...state.filters.tags].some((t) => f.tags.includes(t)));
         }
-        if (state.filters.untaggedOnly) list = list.filter((f) => f.tags.length === 0);
-        if (state.filters.groupedOnly) list = list.filter((f) => groupMembership.value.has(f.path));
+        if (state.filters.tagState) {
+          const wantTagged = state.filters.tagState === 'tagged';
+          list = list.filter((f) => f.tags.length > 0 === wantTagged);
+        }
+        if (state.filters.groupState) {
+          const wantGrouped = state.filters.groupState === 'grouped';
+          list = list.filter((f) => groupMembership.value.has(f.path) === wantGrouped);
+        }
         return list;
       });
 
@@ -1402,7 +1434,7 @@
 
       const hasActiveFilters = computed(() => !!(
         state.filters.tags.size || state.filters.types.size || state.search.trim()
-        || state.filters.untaggedOnly || state.filters.groupedOnly || state.filters.minRes || state.filters.maxRes || state.filters.hasGps
+        || state.filters.tagState || state.filters.groupState || state.filters.minRes || state.filters.maxRes || state.filters.hasGps
       ));
 
       const systemState = computed(() => {
@@ -2830,7 +2862,7 @@
         state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate, fmtElapsed,
         TAGS, tagMeta, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
-        groupMembership, groupById, allFiles, tagCounts, typeCounts, sortedFiles,
+        groupMembership, groupById, allFiles, tagCounts, tagStateRows, toggleTagState, groupStateRows, toggleGroupState, typeCounts, sortedFiles,
         gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
         compareMode, compareGridDims, comparableSelectionCount, openCompareView, exitCompareToSingle,
         sheetSourceFiles, sheetSelectedSet, sheetStrip, onSheetStripScroll, sheetGrid, sheetDims, sheetPerPage, sheetPages, sheetFilenameStem, sheetCurrentPageFiles,
@@ -2903,7 +2935,7 @@
             <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="#6e6b68" stroke-width="1.6"><circle cx="6.6" cy="6.6" r="4.4"/><path d="M10 10l3.4 3.4"/></svg>
             <input id="search-input" v-model="state.search" placeholder="search filenames" />
           </div>
-          <div class="chip" @click="state.filterPanelOpen = !state.filterPanelOpen">Filter <span class="chip-count" v-if="state.filters.tags.size + state.filters.types.size">{{ state.filters.tags.size + state.filters.types.size }}</span></div>
+          <div class="chip" @click="state.filterPanelOpen = !state.filterPanelOpen">Filter <span class="chip-count" v-if="state.filters.tags.size + state.filters.types.size || state.filters.tagState || state.filters.groupState">{{ state.filters.tags.size + state.filters.types.size + (state.filters.tagState ? 1 : 0) + (state.filters.groupState ? 1 : 0) }}</span></div>
           <div class="chip" title="Switch sort field (⌥⌘1 name, ⌥⌘2 date)" @click="state.sortMode = state.sortMode === 'name' ? 'date' : 'name'">Sort: {{ state.sortMode === 'name' ? 'Name' : 'Date' }}</div>
           <div class="chip" :title="state.sortDir === 'asc' ? 'Ascending — click for descending' : 'Descending — click for ascending'" @click="state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc'">{{ state.sortDir === 'asc' ? '↑' : '↓' }}</div>
           <div class="size-slider-group">
@@ -2932,6 +2964,19 @@
                    @click="state.filters.tags.has(t.name) ? state.filters.tags.delete(t.name) : state.filters.tags.add(t.name)">
                 <span class="tree-swatch" :style="{ background: t.var }"></span><span class="name">{{ t.name }}</span>
                 <span class="count">{{ tagCounts[t.name] }}</span>
+              </div>
+              <div v-for="r in tagStateRows" :key="r.name" class="tree-row" :class="{ 'tag-current': state.filters.tagState === r.name }"
+                   @click="toggleTagState(r.name)">
+                <span class="tree-swatch" :class="'swatch-' + r.name"></span><span class="name">{{ r.name }}</span>
+                <span class="count">{{ r.count }}</span>
+              </div>
+            </div>
+            <div class="tree-label">Groups</div>
+            <div class="tree-rows">
+              <div v-for="r in groupStateRows" :key="r.name" class="tree-row" :class="{ 'tag-current': state.filters.groupState === r.name }"
+                   @click="toggleGroupState(r.name)">
+                <span class="tree-swatch" :class="'swatch-' + r.name"></span><span class="name">{{ r.name }}</span>
+                <span class="count">{{ r.count }}</span>
               </div>
             </div>
             <div class="tree-receipt" :class="{ amber: state.receipt.amber }">
@@ -3019,13 +3064,13 @@
                 <div class="state-body">
                   <div class="state-title">0 of {{ allFiles.length }} match</div>
                   <div style="display:flex;flex-wrap:wrap;gap:6px;font-size:11px;font-family:'Geist Mono',ui-monospace,monospace">
-                    <span class="filter-chip" v-for="t in state.filters.tags" :key="t">tag: {{ t }}</span>
+                    <span class="filter-chip" v-for="t in state.filters.tags" :key="t">tag: {{ t }}</span><span class="filter-chip" v-if="state.filters.tagState">{{ state.filters.tagState }}</span><span class="filter-chip" v-if="state.filters.groupState">{{ state.filters.groupState }}</span>
                     <span class="filter-chip" v-for="ty in state.filters.types" :key="ty">type: {{ ty }}</span>
                     <span class="filter-chip" v-if="state.search">name: {{ state.search }}</span>
                   </div>
                   <div class="state-copy">Try removing a filter to bring files back.</div>
                   <div class="state-actions">
-                    <div class="btn-ghost" @click="state.filters.tags.clear(); state.filters.types.clear(); state.filters.untaggedOnly = false; state.filters.groupedOnly = false; state.search = ''">Clear filters</div>
+                    <div class="btn-ghost" @click="state.filters.tags.clear(); state.filters.types.clear(); state.filters.tagState = ''; state.filters.groupState = ''; state.search = ''">Clear filters</div>
                     <div class="btn-ghost" @click="state.filterPanelOpen = true">Edit filter</div>
                   </div>
                 </div>
@@ -3033,9 +3078,9 @@
             </template>
 
             <template v-else>
-              <div class="filter-line" v-if="state.filters.tags.size || state.filters.types.size || state.search">
+              <div class="filter-line" v-if="state.filters.tags.size || state.filters.tagState || state.filters.groupState || state.filters.types.size || state.search">
                 <span class="label">filter:</span>
-                <span class="filter-chip" v-for="t in state.filters.tags" :key="t">tag: {{ t }}</span>
+                <span class="filter-chip" v-for="t in state.filters.tags" :key="t">tag: {{ t }}</span><span class="filter-chip" v-if="state.filters.tagState">{{ state.filters.tagState }}</span><span class="filter-chip" v-if="state.filters.groupState">{{ state.filters.groupState }}</span>
                 <span class="filter-chip" v-for="ty in state.filters.types" :key="ty">type: {{ ty }}</span>
                 <span>· {{ sortedFiles.length }} of {{ allFiles.length }} shown</span>
               </div>
@@ -3128,7 +3173,7 @@
 
           <filter-panel v-if="state.filterPanelOpen" :filters="state.filters" :counts="{ byTag: tagCounts, byType: typeCounts }"
                          :total-shown="sortedFiles.length" :total-all="allFiles.length"
-                         @apply="state.filterPanelOpen = false" @reset="state.filters.tags.clear(); state.filters.types.clear(); state.filters.untaggedOnly = false; state.filters.groupedOnly = false; state.filters.hasGps = false; state.filters.minRes = ''; state.filters.maxRes = ''"
+                         @apply="state.filterPanelOpen = false" @reset="state.filters.tags.clear(); state.filters.types.clear(); state.filters.tagState = ''; state.filters.groupState = ''; state.filters.hasGps = false; state.filters.minRes = ''; state.filters.maxRes = ''"
                          @close="state.filterPanelOpen = false"></filter-panel>
         </div>
 

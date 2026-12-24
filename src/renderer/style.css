@@ -196,6 +196,8 @@ body {
 .tree-row.drop-target { color: var(--text-muted); border: 1px dashed rgba(230, 180, 34, .5); background: rgba(230, 180, 34, .07); }
 .tree-row.drop-target .count { color: var(--accent); }
 .tree-swatch { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.tree-swatch.swatch-tagged, .tree-swatch.swatch-grouped { background: var(--text-muted); }
+.tree-swatch.swatch-untagged, .tree-swatch.swatch-ungrouped { border: 1px solid var(--text-muted); }
 .tree-row.tag-current { background: #212123; color: var(--text-primary); }
 .tree-receipt { margin-top: auto; padding: 10px 12px; border-top: 1px solid var(--border-hairline); font-size: 10.5px; color: var(--text-label-2); font-family: var(--font-mono); line-height: 1.6; }
 .tree-receipt .delta { color: var(--status-live); }
