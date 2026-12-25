@@ -17,6 +17,8 @@
   function stripExt(p) { const b = basename(p); const i = b.lastIndexOf('.'); return i <= 0 ? b : b.slice(0, i); }
   function uid(prefix) { return prefix + Math.random().toString(36).slice(2, 9); }
   function fileUrl(p) { return 'file://' + p.split('/').map(encodeURIComponent).join('/'); }
+  // Spellings of one format share a filter chip.
+  function fileType(p) { const e = extname(p); return e === 'jpeg' ? 'jpg' : e === 'tiff' ? 'tif' : e; }
   function isTiffPath(p) { return /\.tiff?$/i.test(p); }
   function fmtBytes(n) {
     if (n == null) return '—';
@@ -376,8 +378,8 @@
   };
 
   const FilterPanel = {
-    props: { filters: Object, counts: Object, totalShown: Number, totalAll: Number },
-    emits: ['apply', 'reset', 'close'],
+    props: { filters: Object, counts: Object, tagStateRows: Array, groupStateRows: Array, totalShown: Number, totalAll: Number },
+    emits: ['apply', 'reset', 'close', 'tag-state', 'group-state'],
     data() { return { tags: TAGS }; },
     methods: {
       toggleTag(name) {
@@ -418,25 +420,28 @@
             </div>
           </div>
           <div class="fp-section">
-            <div class="fp-section-label">Resolution</div>
-            <div class="res-row">
-              <input class="res-field" v-model="filters.minRes" placeholder="any">
-              <span style="color:#63605e">to</span>
-              <input class="res-field" v-model="filters.maxRes" placeholder="any">
+            <div class="fp-section-label">Tagging</div>
+            <div>
+              <div v-for="r in tagStateRows" :key="r.name" class="fp-check-row compact" @click="$emit('tag-state', r.name)">
+                <span class="checkbox" :class="{ checked: filters.tagState === r.name }">✓</span>
+                <span class="tree-swatch" :class="'swatch-' + r.name"></span>{{ r.name }}
+                <span style="margin-left:auto;font-size:10px;color:#8f8c89;font-family:'Geist Mono',ui-monospace,monospace">{{ r.count }}</span>
+              </div>
+            </div>
+          </div>
+          <div class="fp-section">
+            <div class="fp-section-label">Groups</div>
+            <div>
+              <div v-for="r in groupStateRows" :key="r.name" class="fp-check-row compact" @click="$emit('group-state', r.name)">
+                <span class="checkbox" :class="{ checked: filters.groupState === r.name }">✓</span>
+                <span class="tree-swatch" :class="'swatch-' + r.name"></span>{{ r.name }}
+                <span style="margin-left:auto;font-size:10px;color:#8f8c89;font-family:'Geist Mono',ui-monospace,monospace">{{ r.count }}</span>
+              </div>
             </div>
           </div>
           <div class="fp-section">
             <div class="fp-section-label">Other</div>
             <div>
-              <div class="fp-check-row compact" @click="filters.groupState = filters.groupState === 'grouped' ? '' : 'grouped'">
-                <span class="checkbox" :class="{ checked: filters.groupState === 'grouped' }">✓</span>Grouped items only
-              </div>
-              <div class="fp-check-row compact" @click="filters.hasGps = !filters.hasGps">
-                <span class="checkbox" :class="{ checked: filters.hasGps }">✓</span>Has GPS metadata
-              </div>
-              <div class="fp-check-row compact" @click="filters.tagState = filters.tagState === 'untagged' ? '' : 'untagged'; if (filters.tagState) filters.tags.clear()">
-                <span class="checkbox" :class="{ checked: filters.tagState === 'untagged' }">✓</span>Untagged only
-              </div>
               <div class="fp-check-row compact" @click="filters.includeSubfolders = !filters.includeSubfolders">
                 <span class="checkbox" :class="{ checked: filters.includeSubfolders }">✓</span>Include subfolders
               </div>
@@ -628,7 +633,7 @@
             ['↑ ↓ ← →', 'move selection'], ['↵ / space', 'open fit-width'], ['esc', 'back to grid'],
             ['⌘T', 'new tab'], ['⌘1–9', 'go to tab'], ['⌃⇥ / ⌃⇧⇥', 'next / previous tab'], ['⌘⌥←', 'parent folder'],
             ['⌘F', 'search filenames'], ['⌘⌥R', 'rescan folder'], ['⌘L', 'filter panel'], ['P', 'compare selected images (2–6)'], ['⌘⇧C', 'contact sheet / browse'],
-            ['O', 'open in editor'],
+            ['O', 'open in editor'], ['N', 'add / edit note'],
           ]},
           { label: 'Select & group', rows: [
             ['⌘A', 'select all'], ['⇧click', 'extend'], ['⌘click', 'add / remove'],
@@ -707,7 +712,7 @@
         filterPanelOpen: false,
         filters: reactive({
           tags: new Set(), tagMatch: 'any', types: new Set(),
-          minRes: '', maxRes: '', groupState: '', hasGps: false, tagState: '', includeSubfolders: false,
+          groupState: '', tagState: '', includeSubfolders: false,
         }),
         contextMenu: reactive({ open: false, x: 0, y: 0, targetPath: null, isGroup: false, groupId: null }),
         folderContextMenu: reactive({ open: false, x: 0, y: 0, targetPath: null }),
@@ -953,6 +958,11 @@
         state.noteDrafts.delete(p);
         if (state.noteEditPath === p) state.noteEditPath = null;
       }
+      function editNote(p) {
+        if (state.viewMode === 'sheet' || state.comparePaths.length || !canNote(p)) return;
+        state.noteEditPath = p;
+        selectSingle(p);
+      }
       function commitNoteClear() {
         const p = state.noteClearDialog.path;
         state.noteClearDialog.open = false;
@@ -1190,7 +1200,7 @@
       };
       const typeCounts = computed(() => {
         const c = {};
-        for (const f of folderFiles.value) { const e = extname(f.path); if (e) c[e] = (c[e] || 0) + 1; }
+        for (const f of folderFiles.value) { const e = fileType(f.path); if (e) c[e] = (c[e] || 0) + 1; }
         return c;
       });
 
@@ -1228,7 +1238,7 @@
           const names = lowerNames.value;
           list = list.filter((_, i) => names[i].includes(q));
         }
-        if (state.filters.types.size) list = list.filter((f) => state.filters.types.has(extname(f.path)));
+        if (state.filters.types.size) list = list.filter((f) => state.filters.types.has(fileType(f.path)));
         if (state.filters.tags.size) {
           list = list.filter((f) => state.filters.tagMatch === 'all'
             ? [...state.filters.tags].every((t) => f.tags.includes(t))
@@ -1434,7 +1444,7 @@
 
       const hasActiveFilters = computed(() => !!(
         state.filters.tags.size || state.filters.types.size || state.search.trim()
-        || state.filters.tagState || state.filters.groupState || state.filters.minRes || state.filters.maxRes || state.filters.hasGps
+        || state.filters.tagState || state.filters.groupState
       ));
 
       const systemState = computed(() => {
@@ -1945,7 +1955,7 @@
           case 'move': moveOrCopySelection('move'); break;
           case 'copy': moveOrCopySelection('copy'); break;
           case 'tag': state.tagMenu.open = true; state.tagMenu.x = state.contextMenu.x + 10; state.tagMenu.y = state.contextMenu.y + 10; break;
-          case 'edit-note': state.noteEditPath = p; selectSingle(p); break;
+          case 'edit-note': editNote(p); break;
           case 'clear-note': Object.assign(state.noteClearDialog, { open: true, path: p }); break;
           case 'group': groupSelection(); break;
           case 'rotate': rotateSelection(90); break;
@@ -2642,6 +2652,8 @@
         if ((e.key === 'Enter' || e.key === ' ') && activePath.value && state.viewMode === 'grid') { e.preventDefault(); openViewer(activePath.value); return; }
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); openCompareView(); return; }
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o' && activePath.value) { e.preventDefault(); openSelectionInEditor(); return; }
+        // preventDefault also keeps the "n" out of the field being focused.
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'n') { e.preventDefault(); editNote(activePath.value); return; }
 
         if (e.metaKey && e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); openParentFolder(); return; }
 
@@ -2729,10 +2741,10 @@
       // Push the bits of state the menu's enabled flags depend on; main
       // rebuilds the menu from them. Actions come back as ids.
       function handleMenuAction(id) {
-        // Bare-key accelerators (1–4, 0, [, ], P, O) still reach the menu on
+        // Bare-key accelerators (1–4, 0, [, ], P, O, N) still reach the menu on
         // macOS while a text field has focus, bypassing onKeydown's typing
         // guard — so skip them here when the user is typing.
-        const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
+        const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'edit-note', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
         if (bareKey && (state.inlineRenamePath || isTypingTarget(document.activeElement))) return;
         switch (id) {
           case 'rotate-left': rotateSelection(-90); break;
@@ -2747,6 +2759,7 @@
           case 'rename': if (activePath.value) startInlineRename(activePath.value); break;
           case 'clean-metadata': if (state.selection.length) state.cleanupDialogOpen = true; break;
           case 'open-editor': openSelectionInEditor(); break;
+          case 'edit-note': editNote(activePath.value); break;
           default:
             if (id.startsWith('tag:')) toggleTagOnSelection(id.slice(4));
         }
@@ -3189,8 +3202,10 @@
           </div>
 
           <filter-panel v-if="state.filterPanelOpen" :filters="state.filters" :counts="{ byTag: tagCounts, byType: typeCounts }"
+                         :tag-state-rows="tagStateRows" :group-state-rows="groupStateRows"
                          :total-shown="sortedFiles.length" :total-all="allFiles.length"
-                         @apply="state.filterPanelOpen = false" @reset="state.filters.tags.clear(); state.filters.types.clear(); state.filters.tagState = ''; state.filters.groupState = ''; state.filters.hasGps = false; state.filters.minRes = ''; state.filters.maxRes = ''"
+                         @tag-state="toggleTagState" @group-state="toggleGroupState"
+                         @apply="state.filterPanelOpen = false" @reset="state.filters.tags.clear(); state.filters.types.clear(); state.filters.tagState = ''; state.filters.groupState = '';"
                          @close="state.filterPanelOpen = false"></filter-panel>
         </div>
 
