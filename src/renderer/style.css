@@ -367,7 +367,6 @@ body {
 .pill-toggle.on { background: var(--bg-control); color: var(--text-primary); }
 .type-chip { padding: 3px 9px; border-radius: 12px; font-size: 11.5px; cursor: pointer; background: var(--bg-control); color: var(--text-muted); }
 .type-chip.on { background: var(--accent-tint); border: 1px solid var(--accent-edge); color: var(--accent-text); }
-.res-row { display: flex; align-items: center; gap: 8px; font-size: 11px; font-family: var(--font-mono); color: #dedbd8; }
 .res-field { flex: 1; padding: 5px 8px; border-radius: 5px; background: var(--bg-well-dark); border: 1px solid var(--border-control); outline: none; color: inherit; font: inherit; width: 0; }
 .res-field::placeholder { color: var(--text-label); }
 .fp-footer { display: flex; gap: 8px; padding-top: 2px; }
