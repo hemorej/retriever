@@ -214,6 +214,7 @@ function buildAppMenu() {
           ],
         },
         { type: 'separator' },
+        item('Add / Edit Note', 'edit-note', editable && m.selection === 1, 'N'),
         item('Rename…', 'rename', editable && m.selection === 1, 'CmdOrCtrl+R'),
         item('Clean Metadata…', 'clean-metadata', hasSel, 'CmdOrCtrl+Backspace'),
         item('Open in Editor', 'open-editor', editable && m.selection >= 1, 'O'),

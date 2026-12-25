@@ -628,7 +628,7 @@
             ['↑ ↓ ← →', 'move selection'], ['↵ / space', 'open fit-width'], ['esc', 'back to grid'],
             ['⌘T', 'new tab'], ['⌘1–9', 'go to tab'], ['⌃⇥ / ⌃⇧⇥', 'next / previous tab'], ['⌘⌥←', 'parent folder'],
             ['⌘F', 'search filenames'], ['⌘⌥R', 'rescan folder'], ['⌘L', 'filter panel'], ['P', 'compare selected images (2–6)'], ['⌘⇧C', 'contact sheet / browse'],
-            ['O', 'open in editor'],
+            ['O', 'open in editor'], ['N', 'add / edit note'],
           ]},
           { label: 'Select & group', rows: [
             ['⌘A', 'select all'], ['⇧click', 'extend'], ['⌘click', 'add / remove'],
@@ -952,6 +952,11 @@
       function closeNote(p) {
         state.noteDrafts.delete(p);
         if (state.noteEditPath === p) state.noteEditPath = null;
+      }
+      function editNote(p) {
+        if (state.viewMode === 'sheet' || state.comparePaths.length || !canNote(p)) return;
+        state.noteEditPath = p;
+        selectSingle(p);
       }
       function commitNoteClear() {
         const p = state.noteClearDialog.path;
@@ -1945,7 +1950,7 @@
           case 'move': moveOrCopySelection('move'); break;
           case 'copy': moveOrCopySelection('copy'); break;
           case 'tag': state.tagMenu.open = true; state.tagMenu.x = state.contextMenu.x + 10; state.tagMenu.y = state.contextMenu.y + 10; break;
-          case 'edit-note': state.noteEditPath = p; selectSingle(p); break;
+          case 'edit-note': editNote(p); break;
           case 'clear-note': Object.assign(state.noteClearDialog, { open: true, path: p }); break;
           case 'group': groupSelection(); break;
           case 'rotate': rotateSelection(90); break;
@@ -2642,6 +2647,8 @@
         if ((e.key === 'Enter' || e.key === ' ') && activePath.value && state.viewMode === 'grid') { e.preventDefault(); openViewer(activePath.value); return; }
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); openCompareView(); return; }
         if (!e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o' && activePath.value) { e.preventDefault(); openSelectionInEditor(); return; }
+        // preventDefault also keeps the "n" out of the field being focused.
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'n') { e.preventDefault(); editNote(activePath.value); return; }
 
         if (e.metaKey && e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); openParentFolder(); return; }
 
@@ -2729,10 +2736,10 @@
       // Push the bits of state the menu's enabled flags depend on; main
       // rebuilds the menu from them. Actions come back as ids.
       function handleMenuAction(id) {
-        // Bare-key accelerators (1–4, 0, [, ], P, O) still reach the menu on
+        // Bare-key accelerators (1–4, 0, [, ], P, O, N) still reach the menu on
         // macOS while a text field has focus, bypassing onKeydown's typing
         // guard — so skip them here when the user is typing.
-        const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
+        const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'edit-note', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
         if (bareKey && (state.inlineRenamePath || isTypingTarget(document.activeElement))) return;
         switch (id) {
           case 'rotate-left': rotateSelection(-90); break;
@@ -2747,6 +2754,7 @@
           case 'rename': if (activePath.value) startInlineRename(activePath.value); break;
           case 'clean-metadata': if (state.selection.length) state.cleanupDialogOpen = true; break;
           case 'open-editor': openSelectionInEditor(); break;
+          case 'edit-note': editNote(activePath.value); break;
           default:
             if (id.startsWith('tag:')) toggleTagOnSelection(id.slice(4));
         }
