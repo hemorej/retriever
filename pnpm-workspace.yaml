@@ -15,9 +15,13 @@ minimumReleaseAge: 4320
 # Exceptions for packages where we need to react fast (e.g. security
 # patches you've manually verified): add the package name here.
 
+minimumReleaseAgeExclude:
+  - 'minimatch@11.0.23' # GHSA-69rp-mmxg-f33g; provenance-attested (GitHub Actions); remove after 2026-12-28
+  - '@isaacs/nonrecursive-glob-match@1.1.11' # GHSA-69rp-mmxg-f33g; provenance-attested (GitHub Actions); remove after 2026-12-28
+
 overrides:
-  # GHSA-x3pc-7mcg-p4r2: fixed in 11.0.14. Remove once parents resolve >=11.0.14 on their own.
-  'minimatch@^11.0.1': '11.0.14'
+  # GHSA-x3pc-7mcg-p4r2: fixed in 11.0.14; GHSA-69rp-mmxg-f33g: fixed in 11.0.23. Remove once parents resolve >=11.0.23 on their own.
+  'minimatch@^11.0.1': '11.0.23'
   # @electron/rebuild still asks for ^12; 13.2.0 is the first on tar 8.
   node-gyp: '^13.2.0'
   minimatch@9: '^11.0.1'
