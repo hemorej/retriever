@@ -1697,11 +1697,14 @@
       }
       // A selected collapsed group stands in for all its members; an expanded
       // one only contributes the members actually selected.
-      function openSelectionInEditor() {
-        const paths = [...new Set(state.selection.flatMap((p) => {
+      function expandGroups(paths) {
+        return [...new Set(paths.flatMap((p) => {
           const g = groupByKey.value.get(p);
-          return g && !state.expandedGroups.has(g.id) ? g.memberPaths.filter((q) => state.files.has(q)) : [p];
+          return g && !state.expandedGroups.has(g.id) ? [...g.memberPaths] : [p];
         }))];
+      }
+      function openSelectionInEditor() {
+        const paths = expandGroups(state.selection).filter((p) => state.files.has(p));
         if (!paths.length) return;
         if (paths.length <= EDITOR_CONFIRM_ABOVE) { openInExternalEditor(paths); return; }
         state.openEditorDialog.paths = paths;
@@ -1735,7 +1738,7 @@
       }
       // ---------- drag tiles onto a tree folder ----------
       // Dragging an unselected tile drags just that tile; dragging a selected
-      // one drags the whole selection. Group tiles stand in for all members.
+      // one drags the whole selection. Collapsed group tiles stand in for all members.
       function onTileDragStart(e, p) {
         const wasSelected = selectionSet.value.has(p);
         if (!wasSelected) selectSingle(p);
@@ -1802,12 +1805,6 @@
         ctx.fillText(label, right - 2 - width / 2, top + 11);
       }
       // Group tiles are selected by their key file but stand in for every member.
-      function expandGroups(paths) {
-        return [...new Set(paths.flatMap((p) => {
-          const g = groupByKey.value.get(p);
-          return g ? [...g.memberPaths] : [p];
-        }))];
-      }
       // Resolves with { action, applyAll }, or null if the user cancels.
       let conflictResolve = null;
       function askConflict(name, destName, remaining, mode) {
@@ -2643,7 +2640,6 @@
           else if (state.renameDialogOpen) state.renameDialogOpen = false;
           else if (state.cleanupDialogOpen) state.cleanupDialogOpen = false;
           else if (state.filterPanelOpen) state.filterPanelOpen = false;
-          else if (state.comparePaths.length) state.comparePaths.length = 0;
           else if (state.viewMode === 'viewer') backToGrid();
           else if (state.viewMode === 'sheet') switchToBrowse();
           else if (state.selection.length) state.selection = [];
