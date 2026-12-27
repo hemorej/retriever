@@ -135,6 +135,7 @@ body {
 }
 .tab.active .tab-close { color: #6d6a67; }
 .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-live); flex: none; }
+.tab.dragging { opacity: 0.5; }
 .tab-add { width: 26px; height: 28px; display: grid; place-items: center; color: var(--text-dim); font-size: 15px; cursor: pointer; }
 .watch-indicator { display: flex; align-items: center; gap: 7px; height: 40px; padding-right: 2px; font-size: 11px; color: var(--text-dim); font-family: var(--font-mono); white-space: nowrap; -webkit-app-region: no-drag; }
 .watch-indicator.amber { color: var(--status-danger-text); }

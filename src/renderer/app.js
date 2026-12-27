@@ -683,6 +683,7 @@
       const state = reactive({
         tabs: [{ id: uid('tab'), rootDir: null, watching: false, label: 'Untitled', expandedFolders: null, expandedGroups: null, sheet: defaultSheet() }],
         activeTabId: null,
+        draggingTabId: null,
         files: reactive(new Map()),
         groups: [],
         notes: reactive(new Map()), // noteId -> text, shared by every copy of an image
@@ -959,7 +960,7 @@
         if (state.noteEditPath === p) state.noteEditPath = null;
       }
       function editNote(p) {
-        if (state.viewMode === 'sheet' || state.comparePaths.length || !canNote(p)) return;
+        if (state.viewMode === 'sheet' || compareMode.value || !canNote(p)) return;
         state.noteEditPath = p;
         selectSingle(p);
       }
@@ -1697,11 +1698,14 @@
       }
       // A selected collapsed group stands in for all its members; an expanded
       // one only contributes the members actually selected.
-      function openSelectionInEditor() {
-        const paths = [...new Set(state.selection.flatMap((p) => {
+      function expandGroups(paths) {
+        return [...new Set(paths.flatMap((p) => {
           const g = groupByKey.value.get(p);
-          return g && !state.expandedGroups.has(g.id) ? g.memberPaths.filter((q) => state.files.has(q)) : [p];
+          return g && !state.expandedGroups.has(g.id) ? [...g.memberPaths] : [p];
         }))];
+      }
+      function openSelectionInEditor() {
+        const paths = expandGroups(state.selection).filter((p) => state.files.has(p));
         if (!paths.length) return;
         if (paths.length <= EDITOR_CONFIRM_ABOVE) { openInExternalEditor(paths); return; }
         state.openEditorDialog.paths = paths;
@@ -1735,7 +1739,7 @@
       }
       // ---------- drag tiles onto a tree folder ----------
       // Dragging an unselected tile drags just that tile; dragging a selected
-      // one drags the whole selection. Group tiles stand in for all members.
+      // one drags the whole selection. Collapsed group tiles stand in for all members.
       function onTileDragStart(e, p) {
         const wasSelected = selectionSet.value.has(p);
         if (!wasSelected) selectSingle(p);
@@ -1802,12 +1806,6 @@
         ctx.fillText(label, right - 2 - width / 2, top + 11);
       }
       // Group tiles are selected by their key file but stand in for every member.
-      function expandGroups(paths) {
-        return [...new Set(paths.flatMap((p) => {
-          const g = groupByKey.value.get(p);
-          return g ? [...g.memberPaths] : [p];
-        }))];
-      }
       // Resolves with { action, applyAll }, or null if the user cancels.
       let conflictResolve = null;
       function askConflict(name, destName, remaining, mode) {
@@ -2311,6 +2309,29 @@
         state.activeTabId = t.id;
         saveSession();
       }
+      // Tabs reorder live as one is dragged along the strip. The private drag type
+      // keeps tabs and file drags from being mistaken for each other.
+      function onTabDragStart(e, id) {
+        state.draggingTabId = id;
+        e.dataTransfer.setData('application/x-retriever-tab', id);
+        e.dataTransfer.effectAllowed = 'move';
+      }
+      function onTabDragOver(e, id) {
+        if (!e.dataTransfer.types.includes('application/x-retriever-tab')) return;
+        e.preventDefault();
+        const from = state.tabs.findIndex((t) => t.id === state.draggingTabId);
+        const to = state.tabs.findIndex((t) => t.id === id);
+        if (from === -1 || to === -1 || from === to) return;
+        // Swap only past the midpoint, so tabs of unequal width don't flicker.
+        const r = e.currentTarget.getBoundingClientRect();
+        const past = e.clientX > r.left + r.width / 2;
+        if (past !== from < to) return;
+        state.tabs.splice(to, 0, ...state.tabs.splice(from, 1));
+      }
+      function onTabDragEnd() {
+        state.draggingTabId = null;
+        saveSession();
+      }
       function closeTab(id) {
         if (state.tabs.length === 1) return;
         const i = state.tabs.findIndex((t) => t.id === id);
@@ -2643,7 +2664,6 @@
           else if (state.renameDialogOpen) state.renameDialogOpen = false;
           else if (state.cleanupDialogOpen) state.cleanupDialogOpen = false;
           else if (state.filterPanelOpen) state.filterPanelOpen = false;
-          else if (state.comparePaths.length) state.comparePaths.length = 0;
           else if (state.viewMode === 'viewer') backToGrid();
           else if (state.viewMode === 'sheet') switchToBrowse();
           else if (state.selection.length) state.selection = [];
@@ -2907,7 +2927,7 @@
         openFileContextMenu, handleContextAction, confirmFileDelete, commitFileDelete,
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
         openViewer, backToGrid, stepViewer,
-        selectTab, addTab, closeTab, folderTree, selectFolder, subfolderEntries, loadSubfolders, otherFilesNote, previewSrc, gridThumbSrc,
+        selectTab, addTab, closeTab, onTabDragStart, onTabDragOver, onTabDragEnd, folderTree, selectFolder, subfolderEntries, loadSubfolders, otherFilesNote, previewSrc, gridThumbSrc,
         noteOf, canNote, showNoteField, saveNote, closeNote, commitNoteClear, onThumbLoad, noteDotStyle,
         undo, onSliderPointerDown, onSheetSliderPointerDown, toast, onImageLoad,
       };
@@ -2918,7 +2938,8 @@
       <div class="titlebar">
         <div class="brand"><app-mark :size="18"></app-mark><span class="brand-name">Retriever</span></div>
         <div class="tabstrip">
-          <div v-for="t in state.tabs" :key="t.id" class="tab" :class="{ active: t.id === state.activeTabId }" @click="selectTab(t.id)">
+          <div v-for="t in state.tabs" :key="t.id" class="tab" :class="{ active: t.id === state.activeTabId, dragging: t.id === state.draggingTabId }" @click="selectTab(t.id)"
+               draggable="true" @dragstart="onTabDragStart($event, t.id)" @dragover="onTabDragOver($event, t.id)" @drop.prevent @dragend="onTabDragEnd">
             <span v-if="t.watching" class="tab-dot"></span>
             <span class="tab-label">{{ state.viewMode === 'viewer' && t.id === state.activeTabId && activeFile ? (t.label + ' — ' + activeFile.name) : t.label }}</span>
             <span class="tab-close" @click.stop="closeTab(t.id)">×</span>
