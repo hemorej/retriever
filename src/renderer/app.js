@@ -960,7 +960,7 @@
         if (state.noteEditPath === p) state.noteEditPath = null;
       }
       function editNote(p) {
-        if (state.viewMode === 'sheet' || state.comparePaths.length || !canNote(p)) return;
+        if (state.viewMode === 'sheet' || compareMode.value || !canNote(p)) return;
         state.noteEditPath = p;
         selectSingle(p);
       }
