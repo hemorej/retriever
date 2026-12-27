@@ -122,6 +122,8 @@ directory — on macOS, `~/Library/Application Support/Retriever/`:
 - `session.json` — open tabs, each tab's current folder/subfolder, a grid
   snapshot for instant repaint on relaunch, each tab's tree
   expand/collapse shape, and per-folder sort settings
+- `last-destination.txt` — the folder files were last moved or copied to,
+  where the Move to / Copy to picker opens
 
 Deleting the whole folder resets the app to a clean first-launch state.
 Deleting just one of the above resets only that piece (e.g. remove
