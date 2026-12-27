@@ -32,6 +32,7 @@ let database;
 let watcher;
 let watchedRoot;
 let sessionPath;
+let lastDestPath;
 
 const EXTERNAL_EDITOR_APP = '/Applications/Affinity Photo 2.app';
 const PREVIEW_MAX_DIMENSION = 2000;
@@ -123,6 +124,23 @@ async function writeSessions() {
       // Non-critical — worst case is losing tab restore on next launch.
       console.error('[session] save failed', err);
     }
+  }
+}
+
+// Where files were last moved or copied to, so the destination picker opens
+// there. Kept apart from session.json, which the renderer rewrites whole.
+function readLastDestination() {
+  try {
+    return fs.readFileSync(lastDestPath, 'utf8') || undefined;
+  } catch {
+    return undefined;
+  }
+}
+function saveLastDestination(destDir) {
+  try {
+    fs.writeFileSync(lastDestPath, destDir);
+  } catch (err) {
+    console.error('[last-destination] save failed', err);
   }
 }
 
@@ -270,6 +288,7 @@ app.whenReady().then(() => {
   }
   database = db.openDb(app.getPath('userData'));
   sessionPath = path.join(app.getPath('userData'), 'session.json');
+  lastDestPath = path.join(app.getPath('userData'), 'last-destination.txt');
   thumbnails.initThumbnailCache(app.getPath('userData'));
   createWindow();
 
@@ -439,6 +458,7 @@ app.whenReady().then(() => {
   ipcMain.handle('choose-destination-folder', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
       properties: ['openDirectory', 'createDirectory'],
+      defaultPath: readLastDestination(),
     });
     if (result.canceled || result.filePaths.length === 0) return null;
     return result.filePaths[0];
@@ -496,6 +516,7 @@ app.whenReady().then(() => {
         result.failed.push({ filePath, error: err.message });
       }
     }
+    if (result.done.length) saveLastDestination(destDir);
     return result;
   }
 
