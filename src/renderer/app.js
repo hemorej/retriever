@@ -3157,7 +3157,7 @@
                        @contextmenu="openFileContextMenu($event, entry.file.path)">
                     <div class="tile-thumb">
                       <img draggable="false" loading="lazy" :src="gridThumbSrc(entry.file.path)" :style="{ transform: 'rotate(' + (state.rotations[entry.file.path] || 0) + 'deg)' }" @load="onThumbLoad(entry.file.path, $event)" />
-                      <span v-if="noteOf(entry.file.path)" class="note-dot" :style="noteDotStyle(entry.file.path)"></span>
+                      <span v-if="noteOf(entry.file.path)" class="note-dot" v-dot-shade="state.rotations[entry.file.path]" :style="noteDotStyle(entry.file.path)"></span>
                     </div>
                     <div v-if="state.inlineRenamePath === entry.file.path" class="tile-rename" @click.stop>
                       <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
@@ -3183,7 +3183,7 @@
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
                         <div class="tile-thumb">
                           <img draggable="false" :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" @load="onThumbLoad(p, $event)" />
-                          <span v-if="noteOf(p)" class="note-dot" :style="noteDotStyle(p)"></span>
+                          <span v-if="noteOf(p)" class="note-dot" v-dot-shade="state.rotations[p]" :style="noteDotStyle(p)"></span>
                         </div>
                         <div v-if="state.inlineRenamePath === p" class="tile-rename" @click.stop @dblclick.stop>
                           <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
@@ -3603,6 +3603,48 @@
   // Focus + select on mount. The `autofocus` attribute only works on page load,
   // not for inputs Vue inserts later (inline rename). Retried next frame so a
   // context-menu click finishing doesn't steal focus back.
+  // Darkens a note dot that sits on a bright part of its picture. Blend modes
+  // can't: multiplying gold onto white gives the same gold. Samples only the
+  // patch under the dot, and again only when the picture or its rotation changes.
+  const dotCanvas = document.createElement('canvas');
+  dotCanvas.width = dotCanvas.height = 4;
+  const dotContext = dotCanvas.getContext('2d', { willReadFrequently: true });
+  function shadeNoteDot(el) {
+    const img = el.parentElement.querySelector('img');
+    if (!img || !img.complete || !img.naturalWidth || !img.offsetWidth) return;
+    const turn = el.dotTurn;
+    const key = img.currentSrc + '|' + turn;
+    if (el.dotKey === key) return;
+    el.dotKey = key;
+    // The dot's 7px box, 4px in from the corner, in the picture's own pixels.
+    const scale = img.naturalWidth / img.offsetWidth;
+    const near = 4 * scale, size = 7 * scale;
+    const farX = img.naturalWidth - near - size, farY = img.naturalHeight - near - size;
+    // Which corner of the unrotated picture is shown at the upper right.
+    const [x, y] = { 0: [farX, near], 90: [near, near], 180: [near, farY], 270: [farX, farY] }[turn];
+    let bright = false;
+    try {
+      dotContext.clearRect(0, 0, 4, 4);
+      dotContext.drawImage(img, x, y, size, size, 0, 0, 4, 4);
+      const { data } = dotContext.getImageData(0, 0, 4, 4);
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 4) sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      bright = sum / 16 > 140;
+    } catch { /* unreadable picture: the dot stays gold */ }
+    el.classList.toggle('on-bright', bright);
+  }
+  app.directive('dot-shade', {
+    mounted(el, { value }) {
+      el.dotTurn = value || 0;
+      el.dotImg = el.parentElement.querySelector('img');
+      el.dotLoad = () => shadeNoteDot(el);
+      el.dotImg?.addEventListener('load', el.dotLoad);
+      shadeNoteDot(el);
+    },
+    updated(el, { value }) { el.dotTurn = value || 0; shadeNoteDot(el); },
+    unmounted(el) { el.dotImg?.removeEventListener('load', el.dotLoad); },
+  });
+
   app.directive('focus', {
     mounted(el) {
       const go = () => { el.focus(); el.select(); };
