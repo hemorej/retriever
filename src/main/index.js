@@ -313,6 +313,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle('tag-file', async (_event, { filePath, tagName }) => {
     const row = await ensureTracked(database, filePath);
+    if (row.isCopy) db.clearTags(database, row.id); // the other file's tags
     db.setTag(database, row.id, tagName); // replaces any tag of the same kind
     return { fileId: row.id, hash: row.hash, tags: db.getTagsForFile(database, row.id) };
   });
@@ -335,6 +336,7 @@ app.whenReady().then(() => {
       if (failedPaths.has(filePath)) return [];
       const row = rows[i];
       if (!row) return [{ filePath, tags: [] }]; // untracked, so it has no tags to take away
+      if (row.isCopy) db.clearTags(database, row.id); // the other file's tags
       if (action === 'set') db.setTag(database, row.id, tagName);
       else if (action === 'remove') db.removeTag(database, row.id, tagName);
       else db.clearTags(database, row.id);
