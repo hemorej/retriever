@@ -54,13 +54,18 @@
     return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
 
+  // In colour-scale order, red to dark green. A file holds at most one verdict
+  // (select, reject, maybe) and one of the others; main/db.js enforces it.
   const TAGS = [
-    { name: 'select', className: 't-select', var: 'var(--tag-select)' },
     { name: 'reject', className: 't-reject', var: 'var(--tag-reject)' },
     { name: 'maybe', className: 't-maybe', var: 'var(--tag-maybe)' },
+    { name: 'longlist', className: 't-longlist', var: 'var(--tag-longlist)' },
+    { name: 'shortlist', className: 't-shortlist', var: 'var(--tag-shortlist)' },
     { name: 'published', className: 't-published', var: 'var(--tag-published)' },
+    { name: 'finalist', className: 't-finalist', var: 'var(--tag-finalist)' },
+    { name: 'select', className: 't-select', var: 'var(--tag-select)' },
   ];
-  const TAG_BY_KEY = { 1: 'select', 2: 'reject', 3: 'maybe', 4: 'published' };
+  const TAG_BY_KEY = { 1: 'select', 2: 'reject', 3: 'maybe', 4: 'published', 5: 'longlist', 6: 'shortlist', 7: 'finalist' };
   // Sort a folder falls back to when the user has never explicitly sorted it.
   const DEFAULT_SORT = { mode: 'name', dir: 'asc' };
   // Contact-sheet layout/export settings are per-tab (README: "remembered
@@ -73,6 +78,8 @@
     };
   }
   function tagMeta(name) { return TAGS.find((t) => t.name === name) || { className: '', var: '#888' }; }
+  // A file's tags in TAGS order, so swatches and pills don't depend on which was added first.
+  function orderedTags(tags) { return TAGS.filter((t) => tags.includes(t.name)).map((t) => t.name); }
 
   // ---------- small shared components ----------
   const AppMark = {
@@ -641,7 +648,7 @@
             ['⌘←', 'collapse group'], ['⌘⌥G', 'add to group'],
           ]},
           { label: 'Tag & sort', rows: [
-            ['1', 'select'], ['2', 'reject'], ['3', 'maybe'], ['4', 'published'], ['0', 'clear tags'],
+            ['1', 'select'], ['2', 'reject'], ['3', 'maybe'], ['4', 'published'], ['5', 'longlist'], ['6', 'shortlist'], ['7', 'finalist'], ['0', 'clear tags'],
             ['⌘⌥1', 'sort by name'], ['⌘⌥2', 'sort by date modified'],
           ]},
           { label: 'Files', rows: [
@@ -1169,7 +1176,7 @@
       });
 
       const tagCounts = computed(() => {
-        const c = { select: 0, reject: 0, maybe: 0, published: 0 };
+        const c = Object.fromEntries(TAGS.map((t) => [t.name, 0]));
         for (const f of folderFiles.value) for (const t of f.tags) if (c[t] !== undefined) c[t] += 1;
         return c;
       });
@@ -1498,9 +1505,13 @@
       // long the files take to read. `choose` gets the selection as [path, file]
       // pairs and returns { paths, action, name } for main's 'tag-files'.
       let tagWork = Promise.resolve();
+      function queueTagWork(fn) {
+        tagWork = tagWork.then(fn).catch((e) => toast(e.message, 'error'));
+        return tagWork;
+      }
       function changeTags(choose) {
         const selected = [...state.selection];
-        tagWork = tagWork.then(async () => {
+        return queueTagWork(async () => {
           const { paths, action, name } = choose(selected.map((p) => [p, state.files.get(p)]).filter(([, f]) => f));
           if (!paths.length) return;
           if (action === 'set' && paths.length > 50) toast(`Tagging ${paths.length} files…`, 'notice');
@@ -1513,8 +1524,7 @@
             if (tags.length) persistedTags[p] = [...tags]; else delete persistedTags[p];
           }
           if (failed.length) toast(`Couldn’t tag ${failed.length} file${failed.length === 1 ? '' : 's'}: ${failed[0].error}`, 'error');
-        }).catch((e) => toast(e.message, 'error'));
-        return tagWork;
+        });
       }
       const pathsOf = (files) => files.map(([p]) => p);
       function applyTagToSelection(name) {
@@ -2613,16 +2623,19 @@
       }
 
       // ---------- undo ----------
-      async function undo() {
+      // Queued behind tag changes, so it undoes the last one even if that is still
+      // being saved, and quick undos of the same file can't overlap.
+      function undo() { return queueTagWork(undoLast); }
+      async function undoLast() {
         const action = state.undoStack.pop();
         if (!action) { toast('Nothing to undo.', 'notice'); return; }
         if (action.type === 'tags') {
           const f = state.files.get(action.path);
           if (f) {
-            await window.retriever.clearTags(action.path);
-            for (const t of action.prevTags) await window.retriever.tagFile(action.path, t);
-            f.tags = action.prevTags;
-            if (action.prevTags.length) persistedTags[action.path] = [...action.prevTags];
+            // Copied out of the reactive state: IPC can't clone a proxy.
+            const tags = await window.retriever.restoreTags(action.path, [...action.prevTags]);
+            f.tags = tags;
+            if (tags.length) persistedTags[action.path] = [...tags];
             else delete persistedTags[action.path];
           }
         } else if (action.type === 'rotate') {
@@ -2745,7 +2758,7 @@
         }
         // preventDefault keeps the Tag menu's accelerator from handling the same
         // press, which would toggle the tag straight back off.
-        if (!e.metaKey && ['1', '2', '3', '4'].includes(e.key)) { e.preventDefault(); toggleTagOnSelection(TAG_BY_KEY[e.key]); return; }
+        if (!e.metaKey && Object.hasOwn(TAG_BY_KEY, e.key)) { e.preventDefault(); toggleTagOnSelection(TAG_BY_KEY[e.key]); return; }
         if (!e.metaKey && e.key === '0') { e.preventDefault(); clearTagsForSelection(); return; }
         // [ and ] are handled by the File menu accelerators (see
         // handleMenuAction). On macOS those bare-key accelerators fire even
@@ -2761,7 +2774,7 @@
       // Push the bits of state the menu's enabled flags depend on; main
       // rebuilds the menu from them. Actions come back as ids.
       function handleMenuAction(id) {
-        // Bare-key accelerators (1–4, 0, [, ], P, O, N) still reach the menu on
+        // Bare-key accelerators (1–7, 0, [, ], P, O, N) still reach the menu on
         // macOS while a text field has focus, bypassing onKeydown's typing
         // guard — so skip them here when the user is typing.
         const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'edit-note', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
@@ -2909,7 +2922,7 @@
 
       return {
         state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate, fmtElapsed,
-        TAGS, tagMeta, extname, basename, stripExt,
+        TAGS, tagMeta, orderedTags, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
         groupMembership, groupById, allFiles, tagCounts, tagStateRows, toggleTagState, groupStateRows, toggleGroupState, typeCounts, sortedFiles,
         gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
@@ -3150,14 +3163,14 @@
                        @contextmenu="openFileContextMenu($event, entry.file.path)">
                     <div class="tile-thumb">
                       <img draggable="false" loading="lazy" :src="gridThumbSrc(entry.file.path)" :style="{ transform: 'rotate(' + (state.rotations[entry.file.path] || 0) + 'deg)' }" @load="onThumbLoad(entry.file.path, $event)" />
-                      <span v-if="noteOf(entry.file.path)" class="note-dot" :style="noteDotStyle(entry.file.path)"></span>
+                      <span v-if="noteOf(entry.file.path)" class="note-dot" v-dot-shade="state.rotations[entry.file.path]" :style="noteDotStyle(entry.file.path)"></span>
                     </div>
                     <div v-if="state.inlineRenamePath === entry.file.path" class="tile-rename" @click.stop>
                       <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
                     </div>
                     <div v-else class="tile-name">
                       <span v-if="state.newPaths.has(entry.file.path)" class="new-flag">new</span>
-                      <span v-else-if="entry.file.tags[0]" class="swatch" :style="{ background: tagMeta(entry.file.tags[0]).var }"></span>
+                      <template v-else><span v-for="t in orderedTags(entry.file.tags)" :key="t" class="swatch" :style="{ background: tagMeta(t).var }"></span></template>
                       <span class="fname">{{ entry.file.name }}</span>
                     </div>
                   </div>
@@ -3176,13 +3189,13 @@
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
                         <div class="tile-thumb">
                           <img draggable="false" :src="gridThumbSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" @load="onThumbLoad(p, $event)" />
-                          <span v-if="noteOf(p)" class="note-dot" :style="noteDotStyle(p)"></span>
+                          <span v-if="noteOf(p)" class="note-dot" v-dot-shade="state.rotations[p]" :style="noteDotStyle(p)"></span>
                         </div>
                         <div v-if="state.inlineRenamePath === p" class="tile-rename" @click.stop @dblclick.stop>
                           <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
                         </div>
                         <div v-else class="tile-name">
-                          <span v-if="state.files.get(p).tags[0]" class="swatch" :style="{ background: tagMeta(state.files.get(p).tags[0]).var }"></span>
+                          <span v-for="t in orderedTags(state.files.get(p).tags)" :key="t" class="swatch" :style="{ background: tagMeta(t).var }"></span>
                           <span class="fname">{{ state.files.get(p).name }}</span>
                         </div>
                       </div>
@@ -3238,7 +3251,7 @@
               <span class="info-name">{{ activeFile.name }}</span>
               <span class="info-path">{{ shortenPath(activeFile.dir) }}</span>
               <span class="tag-pills">
-                <span v-for="t in activeFile.tags" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
+                <span v-for="t in orderedTags(activeFile.tags)" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
                 <span class="tag-pill add-tag" @click.stop="state.tagMenu.open = true; state.tagMenu.x = 300; state.tagMenu.y = 250">+ tag</span>
               </span>
             </div>
@@ -3369,7 +3382,7 @@
             <div class="info-name">{{ activeFile.name }}</div>
             <div class="info-path">{{ shortenPath(activeFile.dir) }}</div>
             <div class="tag-pills" style="margin-left:0">
-              <span v-for="t in activeFile.tags" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
+              <span v-for="t in orderedTags(activeFile.tags)" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
             </div>
           </div>
           <div class="info-main">
@@ -3596,6 +3609,48 @@
   // Focus + select on mount. The `autofocus` attribute only works on page load,
   // not for inputs Vue inserts later (inline rename). Retried next frame so a
   // context-menu click finishing doesn't steal focus back.
+  // Darkens a note dot that sits on a bright part of its picture. Blend modes
+  // can't: multiplying gold onto white gives the same gold. Samples only the
+  // patch under the dot, and again only when the picture or its rotation changes.
+  const dotCanvas = document.createElement('canvas');
+  dotCanvas.width = dotCanvas.height = 4;
+  const dotContext = dotCanvas.getContext('2d', { willReadFrequently: true });
+  function shadeNoteDot(el) {
+    const img = el.parentElement.querySelector('img');
+    if (!img || !img.complete || !img.naturalWidth || !img.offsetWidth) return;
+    const turn = el.dotTurn;
+    const key = img.currentSrc + '|' + turn;
+    if (el.dotKey === key) return;
+    el.dotKey = key;
+    // The dot's 7px box, 4px in from the corner, in the picture's own pixels.
+    const scale = img.naturalWidth / img.offsetWidth;
+    const near = 4 * scale, size = 7 * scale;
+    const farX = img.naturalWidth - near - size, farY = img.naturalHeight - near - size;
+    // Which corner of the unrotated picture is shown at the upper right.
+    const [x, y] = { 0: [farX, near], 90: [near, near], 180: [near, farY], 270: [farX, farY] }[turn];
+    let bright = false;
+    try {
+      dotContext.clearRect(0, 0, 4, 4);
+      dotContext.drawImage(img, x, y, size, size, 0, 0, 4, 4);
+      const { data } = dotContext.getImageData(0, 0, 4, 4);
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 4) sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      bright = sum / 16 > 140;
+    } catch { /* unreadable picture: the dot stays gold */ }
+    el.classList.toggle('on-bright', bright);
+  }
+  app.directive('dot-shade', {
+    mounted(el, { value }) {
+      el.dotTurn = value || 0;
+      el.dotImg = el.parentElement.querySelector('img');
+      el.dotLoad = () => shadeNoteDot(el);
+      el.dotImg?.addEventListener('load', el.dotLoad);
+      shadeNoteDot(el);
+    },
+    updated(el, { value }) { el.dotTurn = value || 0; shadeNoteDot(el); },
+    unmounted(el) { el.dotImg?.removeEventListener('load', el.dotLoad); },
+  });
+
   app.directive('focus', {
     mounted(el) {
       const go = () => { el.focus(); el.select(); };

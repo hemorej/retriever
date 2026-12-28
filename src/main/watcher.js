@@ -299,8 +299,24 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   return watcher;
 }
 
+// Whether a tracked file is still at trackedPath, making filePath a copy of it
+// rather than its new location. A path that can't be reached (permissions, an
+// unmounted drive) counts as still there; the same file under another name
+// (a case-only rename) doesn't count as a copy.
+async function isCopyOf(trackedPath, filePath) {
+  if (isUnmounted(trackedPath)) return true;
+  try {
+    const [a, b] = await Promise.all([fs.promises.stat(trackedPath), fs.promises.stat(filePath)]);
+    return a.ino !== b.ino || a.dev !== b.dev;
+  } catch (err) {
+    return err.code !== 'ENOENT' && err.code !== 'ENOTDIR';
+  }
+}
+
 // Called when the user tags/groups a file that doesn't have a DB row yet.
-// This is the only place a file gets hashed proactively.
+// This is the only place a file gets hashed proactively. `isCopy` is set on the
+// returned row when it was taken over from an identical file that still exists:
+// its tags are then the other file's, not ones given to this file.
 async function ensureTracked(database, filePath) {
   const existing = db.getByPath(database, filePath);
   if (existing) return existing;
@@ -310,9 +326,12 @@ async function ensureTracked(database, filePath) {
 
   const byHash = db.getByHash(database, hash);
   if (byHash) {
-    // Same content already tracked under another (lost) path — re-point it.
+    const copy = !!byHash.path && byHash.path !== filePath && await isCopyOf(byHash.path, filePath);
+    // The watcher may have marked the row lost while we were checking.
+    const isCopy = copy && !!db.getByHash(database, hash).path;
+    // Same content already tracked under another path — re-point it.
     db.reattachPath(database, hash, filePath, mtimeMs);
-    return db.getByHash(database, hash);
+    return { ...db.getByHash(database, hash), isCopy };
   }
 
   return db.insertFile(database, { hash, filePath, size, mtimeMs });

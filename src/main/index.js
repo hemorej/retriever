@@ -227,6 +227,9 @@ function buildAppMenu() {
             item('Reject', 'tag:reject', hasSel, '2'),
             item('Maybe', 'tag:maybe', hasSel, '3'),
             item('Published', 'tag:published', hasSel, '4'),
+            item('Longlist', 'tag:longlist', hasSel, '5'),
+            item('Shortlist', 'tag:shortlist', hasSel, '6'),
+            item('Finalist', 'tag:finalist', hasSel, '7'),
             { type: 'separator' },
             item('Clear Tags', 'tag:clear', hasSel, '0'),
           ],
@@ -308,13 +311,15 @@ app.whenReady().then(() => {
 
   ipcMain.handle('watch-folder', (_event, { rootDir, watchId }) => startWatching(rootDir, watchId));
 
-  ipcMain.handle('tag-file', async (_event, { filePath, tagName }) => {
-    const row = await ensureTracked(database, filePath);
-    db.setTag(database, row.id, tagName); // one tag per file: replaces any previous
-    return { fileId: row.id, hash: row.hash, tags: db.getTagsForFile(database, row.id) };
+  // Gives a file exactly these tags (undo); resolves with the tags it now has.
+  ipcMain.handle('restore-tags', async (_event, { filePath, tags }) => {
+    const row = tags.length ? await ensureTracked(database, filePath) : db.getByPath(database, filePath);
+    if (!row) return []; // untracked, so it has no tags to take away
+    db.replaceTags(database, row.id, tags);
+    return db.getTagsForFile(database, row.id);
   });
 
-  // Tags a whole selection at once: `action` is 'set' (replacing any other tag),
+  // Tags a whole selection at once: `action` is 'set' (replacing any tag of the same kind),
   // 'remove' or 'clear'. Files can fail individually, e.g. when they vanished:
   // resolves with { done: [{ filePath, tags }], failed: [{ filePath, error }] }.
   ipcMain.handle('tag-files', async (_event, { filePaths, action, tagName }) => {
@@ -332,6 +337,7 @@ app.whenReady().then(() => {
       if (failedPaths.has(filePath)) return [];
       const row = rows[i];
       if (!row) return [{ filePath, tags: [] }]; // untracked, so it has no tags to take away
+      if (row.isCopy) db.clearTags(database, row.id); // the other file's tags
       if (action === 'set') db.setTag(database, row.id, tagName);
       else if (action === 'remove') db.removeTag(database, row.id, tagName);
       else db.clearTags(database, row.id);
@@ -399,13 +405,6 @@ app.whenReady().then(() => {
 
   // Displayed size of each image as { w, h } (null if unknown), in order.
   ipcMain.handle('get-dimensions', (_event, filePaths) => mapLimit(filePaths, 8, readDimensions));
-
-  ipcMain.handle('clear-tags', (_event, filePath) => {
-    const row = db.getByPath(database, filePath);
-    if (!row) return [];
-    db.clearTags(database, row.id);
-    return db.getTagsForFile(database, row.id);
-  });
 
   ipcMain.handle('reveal-in-finder', (_event, filePath) => {
     shell.showItemInFolder(filePath);
