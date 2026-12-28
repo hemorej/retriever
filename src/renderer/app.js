@@ -1028,6 +1028,10 @@
         } else if (evt.type === 'changed') {
           const f = state.files.get(evt.filePath);
           if (f) { f.size = evt.size; f.mtimeMs = evt.mtimeMs; onFileChanged(evt.filePath); }
+        } else if (evt.type === 'tags') {
+          if (evt.tags.length) persistedTags[evt.filePath] = [...evt.tags]; else delete persistedTags[evt.filePath];
+          const f = state.files.get(evt.filePath);
+          if (f) f.tags = [...evt.tags];
         } else if (evt.type === 'groups') {
           reloadGroups();
         } else if (evt.type === 'note') {
@@ -1858,16 +1862,7 @@
               state.files.delete(p);
               dropFromCompare(p);
             }
-            // Groups list members by path. Within the root the watcher's
-            // 'moved' event re-points them; outside it, drop them from view.
-            if (!(destDir + '/').startsWith(activeTab.value.rootDir + '/')) {
-              const gone = new Set(r.sources);
-              for (const g of state.groups) {
-                g.memberPaths = g.memberPaths.filter((p) => !gone.has(p));
-                if (gone.has(g.keyPath)) g.keyPath = g.memberPaths[0];
-              }
-              state.groups = state.groups.filter((g) => g.memberPaths.length);
-            }
+            await reloadGroups();
           }
           const verb = mode === 'move' ? 'moved' : 'copied';
           const notes = [];

@@ -224,7 +224,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       if (hash !== null && hash === candidate.hash) {
         const from = lastKnownPath.get(candidate.id) ?? candidate.path;
         lastKnownPath.delete(candidate.id);
-        db.reattachPath(database, hash, filePath, mtimeMs);
+        db.reattachPath(database, candidate.id, filePath, mtimeMs);
         onEvent({
           type: 'moved', filePath, from, fileId: candidate.id, size, mtimeMs,
           tags: db.getTagsForFile(database, candidate.id), ...noteFields(filePath, size, mtimeMs),
@@ -251,7 +251,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       if (hash !== row.hash || db.getByPath(database, newPath)) continue;
       recentAdds.delete(newPath);
       lastKnownPath.delete(row.id);
-      db.reattachPath(database, row.hash, newPath, r.mtimeMs);
+      db.reattachPath(database, row.id, newPath, r.mtimeMs);
       onEvent({ type: 'moved', filePath: newPath, from: oldPath, fileId: row.id, size: r.size, mtimeMs: r.mtimeMs, tags: db.getTagsForFile(database, row.id) });
       return;
     }
@@ -314,9 +314,8 @@ async function isCopyOf(trackedPath, filePath) {
 }
 
 // Called when the user tags/groups a file that doesn't have a DB row yet.
-// This is the only place a file gets hashed proactively. `isCopy` is set on the
-// returned row when it was taken over from an identical file that still exists:
-// its tags are then the other file's, not ones given to this file.
+// This is the only place a file gets hashed proactively. An identical copy of a
+// tracked file gets a row of its own, so it takes neither tags nor group.
 async function ensureTracked(database, filePath) {
   const existing = db.getByPath(database, filePath);
   if (existing) return existing;
@@ -324,17 +323,16 @@ async function ensureTracked(database, filePath) {
   const { size, mtimeMs } = await statAsync(filePath);
   const hash = await hashFile(filePath);
 
-  const byHash = db.getByHash(database, hash);
-  if (byHash) {
-    const copy = !!byHash.path && byHash.path !== filePath && await isCopyOf(byHash.path, filePath);
-    // The watcher may have marked the row lost while we were checking.
-    const isCopy = copy && !!db.getByHash(database, hash).path;
-    // Same content already tracked under another path — re-point it.
-    db.reattachPath(database, hash, filePath, mtimeMs);
-    return { ...db.getByHash(database, hash), isCopy };
+  for (const { id, path: trackedPath } of db.getAllByHash(database, hash)) {
+    if (trackedPath && await isCopyOf(trackedPath, filePath)) continue;
+    // Lost or renamed: re-point it, unless it was claimed while we were checking.
+    const now = db.getById(database, id);
+    if (now.path && now.path !== trackedPath) continue;
+    db.reattachPath(database, id, filePath, mtimeMs);
+    return db.getById(database, id);
   }
 
-  return db.insertFile(database, { hash, filePath, size, mtimeMs });
+  return db.getByPath(database, filePath) || db.insertFile(database, { hash, filePath, size, mtimeMs });
 }
 
 module.exports = { createWatcher, ensureTracked, isImage };

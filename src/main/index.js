@@ -337,7 +337,6 @@ app.whenReady().then(() => {
       if (failedPaths.has(filePath)) return [];
       const row = rows[i];
       if (!row) return [{ filePath, tags: [] }]; // untracked, so it has no tags to take away
-      if (row.isCopy) db.clearTags(database, row.id); // the other file's tags
       if (action === 'set') db.setTag(database, row.id, tagName);
       else if (action === 'remove') db.removeTag(database, row.id, tagName);
       else db.clearTags(database, row.id);
@@ -430,8 +429,23 @@ app.whenReady().then(() => {
     }
     notes.forgetPath(database, candidate); // a deleted file's leftover record
     await fs.promises.copyFile(filePath, candidate);
+    await copyTags(filePath, candidate);
     return candidate;
   });
+
+  // Notes follow a copy by content; tags need handing over.
+  async function copyTags(from, to) {
+    const tags = db.copyTags(database, from, to, await statAsync(to));
+    sendFsEvent({ type: 'tags', filePath: to, tags });
+  }
+
+  // Tags follow a move to another folder; groups stay behind.
+  function moveToFolder(from, to) {
+    const tags = db.moveToFolder(database, from, to);
+    sendFsEvent({ type: 'tags', filePath: from, tags: [] });
+    sendFsEvent({ type: 'tags', filePath: to, tags });
+    sendFsEvent({ type: 'groups' });
+  }
 
   // Plain on-disk rename. The watcher's own unlink/add pair (matched by
   // content hash) is what keeps a tracked file's tags/group attached — this
@@ -497,6 +511,7 @@ app.whenReady().then(() => {
         if (mode === 'copy') {
           notes.forgetPath(database, dest); // a deleted file's leftover record
           await fs.promises.copyFile(filePath, dest);
+          await copyTags(filePath, dest);
         } else {
           try {
             await fs.promises.rename(filePath, dest);
@@ -506,6 +521,7 @@ app.whenReady().then(() => {
             await fs.promises.unlink(filePath);
           }
           notes.movePath(database, filePath, dest);
+          moveToFolder(filePath, dest);
         }
         result.done.push(dest);
         result.sources.push(filePath);

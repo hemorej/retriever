@@ -108,7 +108,10 @@ means most `add`/`unlink` events are just reported to the UI as plain
 filesystem entries with no db lookup at all. When a *tracked* file
 disappears, its row is kept with `path = NULL` ("lost") rather than
 deleted (unless its `/Volumes` drive is merely unmounted); a new file whose size matches a lost row gets hash-compared, and
-a match re-points the row (`moved`) instead of creating a new one.
+a match re-points the row (`moved`) instead of creating a new one. Identical
+copies have a row each. Tags and notes follow a copy or move; groups are
+confined to their folder, so a copy joins none and a moved file leaves its
+group (`copyTags`/`moveToFolder` in db.js, `settleGroups` for outside moves).
 
 ### Renderer performance guardrails — don't remove these without reason
 
