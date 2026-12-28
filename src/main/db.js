@@ -202,6 +202,14 @@ function clearTags(db, fileId) {
   db.prepare('DELETE FROM file_tags WHERE file_id = ?').run(fileId);
 }
 
+// Makes tagNames the file's exact set of tags, whatever it had before.
+function replaceTags(db, fileId, tagNames) {
+  db.transaction(() => {
+    clearTags(db, fileId);
+    for (const name of tagNames) addTag(db, fileId, name);
+  })();
+}
+
 function getTagsForFile(db, fileId) {
   return db
     .prepare(
@@ -352,6 +360,7 @@ module.exports = {
   setTag,
   removeTag,
   clearTags,
+  replaceTags,
   getTagsForFile,
   getAllFileTags,
 };

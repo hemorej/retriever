@@ -311,11 +311,12 @@ app.whenReady().then(() => {
 
   ipcMain.handle('watch-folder', (_event, { rootDir, watchId }) => startWatching(rootDir, watchId));
 
-  ipcMain.handle('tag-file', async (_event, { filePath, tagName }) => {
-    const row = await ensureTracked(database, filePath);
-    if (row.isCopy) db.clearTags(database, row.id); // the other file's tags
-    db.setTag(database, row.id, tagName); // replaces any tag of the same kind
-    return { fileId: row.id, hash: row.hash, tags: db.getTagsForFile(database, row.id) };
+  // Gives a file exactly these tags (undo); resolves with the tags it now has.
+  ipcMain.handle('restore-tags', async (_event, { filePath, tags }) => {
+    const row = tags.length ? await ensureTracked(database, filePath) : db.getByPath(database, filePath);
+    if (!row) return []; // untracked, so it has no tags to take away
+    db.replaceTags(database, row.id, tags);
+    return db.getTagsForFile(database, row.id);
   });
 
   // Tags a whole selection at once: `action` is 'set' (replacing any tag of the same kind),
@@ -404,13 +405,6 @@ app.whenReady().then(() => {
 
   // Displayed size of each image as { w, h } (null if unknown), in order.
   ipcMain.handle('get-dimensions', (_event, filePaths) => mapLimit(filePaths, 8, readDimensions));
-
-  ipcMain.handle('clear-tags', (_event, filePath) => {
-    const row = db.getByPath(database, filePath);
-    if (!row) return [];
-    db.clearTags(database, row.id);
-    return db.getTagsForFile(database, row.id);
-  });
 
   ipcMain.handle('reveal-in-finder', (_event, filePath) => {
     shell.showItemInFolder(filePath);

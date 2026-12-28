@@ -1505,9 +1505,13 @@
       // long the files take to read. `choose` gets the selection as [path, file]
       // pairs and returns { paths, action, name } for main's 'tag-files'.
       let tagWork = Promise.resolve();
+      function queueTagWork(fn) {
+        tagWork = tagWork.then(fn).catch((e) => toast(e.message, 'error'));
+        return tagWork;
+      }
       function changeTags(choose) {
         const selected = [...state.selection];
-        tagWork = tagWork.then(async () => {
+        return queueTagWork(async () => {
           const { paths, action, name } = choose(selected.map((p) => [p, state.files.get(p)]).filter(([, f]) => f));
           if (!paths.length) return;
           if (action === 'set' && paths.length > 50) toast(`Tagging ${paths.length} files…`, 'notice');
@@ -1520,8 +1524,7 @@
             if (tags.length) persistedTags[p] = [...tags]; else delete persistedTags[p];
           }
           if (failed.length) toast(`Couldn’t tag ${failed.length} file${failed.length === 1 ? '' : 's'}: ${failed[0].error}`, 'error');
-        }).catch((e) => toast(e.message, 'error'));
-        return tagWork;
+        });
       }
       const pathsOf = (files) => files.map(([p]) => p);
       function applyTagToSelection(name) {
@@ -2620,16 +2623,19 @@
       }
 
       // ---------- undo ----------
-      async function undo() {
+      // Queued behind tag changes, so it undoes the last one even if that is still
+      // being saved, and quick undos of the same file can't overlap.
+      function undo() { return queueTagWork(undoLast); }
+      async function undoLast() {
         const action = state.undoStack.pop();
         if (!action) { toast('Nothing to undo.', 'notice'); return; }
         if (action.type === 'tags') {
           const f = state.files.get(action.path);
           if (f) {
-            await window.retriever.clearTags(action.path);
-            for (const t of action.prevTags) await window.retriever.tagFile(action.path, t);
-            f.tags = action.prevTags;
-            if (action.prevTags.length) persistedTags[action.path] = [...action.prevTags];
+            // Copied out of the reactive state: IPC can't clone a proxy.
+            const tags = await window.retriever.restoreTags(action.path, [...action.prevTags]);
+            f.tags = tags;
+            if (tags.length) persistedTags[action.path] = [...tags];
             else delete persistedTags[action.path];
           }
         } else if (action.type === 'rotate') {
