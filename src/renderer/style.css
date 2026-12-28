@@ -348,7 +348,7 @@ body {
 
 .viewer-compare-grid { flex: 1; min-height: 0; box-sizing: border-box; display: grid; gap: 14px; padding: 22px; }
 .viewer-compare-cell { min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }
-.viewer-compare-cell:hover img { border-color: var(--accent); }
+.viewer-compare-cell:hover img, .viewer-compare-cell.targeted img { border-color: var(--accent); }
 .viewer-compare-cell img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; box-sizing: border-box; border: 1px solid var(--border-hairline); }
 
 /* ---------- filter panel ---------- */

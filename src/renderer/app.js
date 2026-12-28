@@ -1040,6 +1040,9 @@
             pendingRenames.delete(evt.filePath);
             const i = state.selection.indexOf(evt.filePath);
             if (i !== -1) state.selection[i] = renamedTo;
+            renameInCompare(evt.filePath, renamedTo);
+          } else {
+            dropFromCompare(evt.filePath);
           }
           counts.removed += 1;
         } else if (evt.type === 'lost') {
@@ -1077,6 +1080,7 @@
           }
           const i = state.selection.indexOf(evt.from);
           if (i !== -1) state.selection[i] = evt.filePath;
+          renameInCompare(evt.from, evt.filePath);
           counts.moved += 1;
         } else if (evt.type === 'ready') {
           scanning = false;
@@ -1708,7 +1712,9 @@
       }
       // A selected collapsed group stands in for all its members; an expanded
       // one only contributes the members actually selected.
+      // Compare view acts on the pictures shown, never on the rest of their group.
       function expandGroups(paths) {
+        if (compareMode.value) return [...paths];
         return [...new Set(paths.flatMap((p) => {
           const g = groupByKey.value.get(p);
           return g && !state.expandedGroups.has(g.id) ? [...g.memberPaths] : [p];
@@ -1850,6 +1856,7 @@
             for (const p of r.sources) {
               noteDeparture(p);
               state.files.delete(p);
+              dropFromCompare(p);
             }
             // Groups list members by path. Within the root the watcher's
             // 'moved' event re-points them; outside it, drop them from view.
@@ -1947,7 +1954,8 @@
       // ---------- context menu ----------
       function openFileContextMenu(e, p) {
         e.preventDefault();
-        if (!state.selection.includes(p)) selectSingle(p);
+        // In compare view every tile is selected; the menu acts on this one only.
+        if (compareMode.value || !state.selection.includes(p)) selectSingle(p);
         state.contextMenu.open = true;
         state.contextMenu.x = Math.min(e.clientX, window.innerWidth - 236);
         state.contextMenu.y = Math.min(e.clientY, window.innerHeight - 400);
@@ -1983,7 +1991,10 @@
         state.fileDeleteDialog.open = false;
         if (!paths.length) return;
         for (const p of paths) {
-          try { await window.retriever.trashPath(p); } catch (e) { toast(e.message, 'error'); }
+          try {
+            await window.retriever.trashPath(p);
+            dropFromCompare(p);
+          } catch (e) { toast(e.message, 'error'); }
         }
         toast(`Moved ${paths.length} file${paths.length === 1 ? '' : 's'} to Trash`);
         const deleted = new Set(paths);
@@ -2068,6 +2079,19 @@
         state.viewMode = 'viewer';
       }
       function exitCompareToSingle(p) { state.comparePaths.length = 0; selectSingle(p); }
+      // A file that was trashed, moved or removed leaves the comparison; with
+      // one picture left, show that one on its own.
+      function dropFromCompare(p) {
+        const i = state.comparePaths.indexOf(p);
+        if (i === -1) return;
+        state.comparePaths.splice(i, 1);
+        state.selection = state.selection.filter((x) => x !== p);
+        if (state.comparePaths.length === 1) exitCompareToSingle(state.comparePaths[0]);
+      }
+      function renameInCompare(from, to) {
+        const i = state.comparePaths.indexOf(from);
+        if (i !== -1) state.comparePaths[i] = to;
+      }
 
       // ---------- contact sheet ----------
       // A peer view of Browse (not a dialog) that replaces the grid in the
@@ -3342,7 +3366,7 @@
           <template v-else-if="compareMode">
             <div class="viewer-body">
               <div class="viewer-compare-grid" :style="{ gridTemplateColumns: 'repeat(' + compareGridDims.cols + ', 1fr)', gridTemplateRows: 'repeat(' + compareGridDims.rows + ', 1fr)' }">
-                <div class="viewer-compare-cell" v-for="p in state.comparePaths" :key="p" @click="exitCompareToSingle(p)" :title="p">
+                <div class="viewer-compare-cell" v-for="p in state.comparePaths" :key="p" :class="{ targeted: state.selection.length === 1 && state.selection[0] === p }" @click="exitCompareToSingle(p)" @contextmenu="openFileContextMenu($event, p)" :title="p">
                   <img :src="previewSrc(p)" :style="{ transform: 'rotate(' + (state.rotations[p] || 0) + 'deg)' }" />
                 </div>
               </div>
@@ -3367,7 +3391,7 @@
           </template>
 
           <context-menu v-if="state.contextMenu.open" :x="state.contextMenu.x" :y="state.contextMenu.y"
-                         :can-group="state.selection.length >= 2" :can-note="canNote(state.contextMenu.targetPath)" :has-note="!!noteOf(state.contextMenu.targetPath)" @action="handleContextAction"></context-menu>
+                         :can-group="state.selection.length >= 2" :can-note="!compareMode && canNote(state.contextMenu.targetPath)" :has-note="!!noteOf(state.contextMenu.targetPath)" @action="handleContextAction"></context-menu>
           <tag-menu v-if="state.tagMenu.open" :x="state.tagMenu.x" :y="state.tagMenu.y" @pick="pickFromTagMenu" @click.stop></tag-menu>
         </div>
 
