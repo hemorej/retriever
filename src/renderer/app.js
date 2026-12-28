@@ -54,13 +54,18 @@
     return el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
 
+  // In colour-scale order, red to dark green. A file holds at most one verdict
+  // (select, reject, maybe) and one of the others; main/db.js enforces it.
   const TAGS = [
-    { name: 'select', className: 't-select', var: 'var(--tag-select)' },
     { name: 'reject', className: 't-reject', var: 'var(--tag-reject)' },
     { name: 'maybe', className: 't-maybe', var: 'var(--tag-maybe)' },
+    { name: 'longlist', className: 't-longlist', var: 'var(--tag-longlist)' },
+    { name: 'shortlist', className: 't-shortlist', var: 'var(--tag-shortlist)' },
     { name: 'published', className: 't-published', var: 'var(--tag-published)' },
+    { name: 'finalist', className: 't-finalist', var: 'var(--tag-finalist)' },
+    { name: 'select', className: 't-select', var: 'var(--tag-select)' },
   ];
-  const TAG_BY_KEY = { 1: 'select', 2: 'reject', 3: 'maybe', 4: 'published' };
+  const TAG_BY_KEY = { 1: 'select', 2: 'reject', 3: 'maybe', 4: 'published', 5: 'longlist', 6: 'shortlist', 7: 'finalist' };
   // Sort a folder falls back to when the user has never explicitly sorted it.
   const DEFAULT_SORT = { mode: 'name', dir: 'asc' };
   // Contact-sheet layout/export settings are per-tab (README: "remembered
@@ -73,6 +78,8 @@
     };
   }
   function tagMeta(name) { return TAGS.find((t) => t.name === name) || { className: '', var: '#888' }; }
+  // A file's tags in TAGS order, so swatches and pills don't depend on which was added first.
+  function orderedTags(tags) { return TAGS.filter((t) => tags.includes(t.name)).map((t) => t.name); }
 
   // ---------- small shared components ----------
   const AppMark = {
@@ -641,7 +648,7 @@
             ['⌘←', 'collapse group'], ['⌘⌥G', 'add to group'],
           ]},
           { label: 'Tag & sort', rows: [
-            ['1', 'select'], ['2', 'reject'], ['3', 'maybe'], ['4', 'published'], ['0', 'clear tags'],
+            ['1', 'select'], ['2', 'reject'], ['3', 'maybe'], ['4', 'published'], ['5', 'longlist'], ['6', 'shortlist'], ['7', 'finalist'], ['0', 'clear tags'],
             ['⌘⌥1', 'sort by name'], ['⌘⌥2', 'sort by date modified'],
           ]},
           { label: 'Files', rows: [
@@ -1169,7 +1176,7 @@
       });
 
       const tagCounts = computed(() => {
-        const c = { select: 0, reject: 0, maybe: 0, published: 0 };
+        const c = Object.fromEntries(TAGS.map((t) => [t.name, 0]));
         for (const f of folderFiles.value) for (const t of f.tags) if (c[t] !== undefined) c[t] += 1;
         return c;
       });
@@ -2745,7 +2752,7 @@
         }
         // preventDefault keeps the Tag menu's accelerator from handling the same
         // press, which would toggle the tag straight back off.
-        if (!e.metaKey && ['1', '2', '3', '4'].includes(e.key)) { e.preventDefault(); toggleTagOnSelection(TAG_BY_KEY[e.key]); return; }
+        if (!e.metaKey && Object.hasOwn(TAG_BY_KEY, e.key)) { e.preventDefault(); toggleTagOnSelection(TAG_BY_KEY[e.key]); return; }
         if (!e.metaKey && e.key === '0') { e.preventDefault(); clearTagsForSelection(); return; }
         // [ and ] are handled by the File menu accelerators (see
         // handleMenuAction). On macOS those bare-key accelerators fire even
@@ -2761,7 +2768,7 @@
       // Push the bits of state the menu's enabled flags depend on; main
       // rebuilds the menu from them. Actions come back as ids.
       function handleMenuAction(id) {
-        // Bare-key accelerators (1–4, 0, [, ], P, O, N) still reach the menu on
+        // Bare-key accelerators (1–7, 0, [, ], P, O, N) still reach the menu on
         // macOS while a text field has focus, bypassing onKeydown's typing
         // guard — so skip them here when the user is typing.
         const bareKey = id.startsWith('tag:') || ['rotate-left', 'rotate-right', 'compare', 'open-editor', 'edit-note', 'clean-metadata'].includes(id); // ⌘⌫ edits text too
@@ -2909,7 +2916,7 @@
 
       return {
         state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate, fmtElapsed,
-        TAGS, tagMeta, extname, basename, stripExt,
+        TAGS, tagMeta, orderedTags, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
         groupMembership, groupById, allFiles, tagCounts, tagStateRows, toggleTagState, groupStateRows, toggleGroupState, typeCounts, sortedFiles,
         gridEntries, renderedEntries, selectionSet, expandedGroupList, navOrder, filmstripOrder, activePath, activeFile, activeGroupId, systemState,
@@ -3157,7 +3164,7 @@
                     </div>
                     <div v-else class="tile-name">
                       <span v-if="state.newPaths.has(entry.file.path)" class="new-flag">new</span>
-                      <span v-else-if="entry.file.tags[0]" class="swatch" :style="{ background: tagMeta(entry.file.tags[0]).var }"></span>
+                      <template v-else><span v-for="t in orderedTags(entry.file.tags)" :key="t" class="swatch" :style="{ background: tagMeta(t).var }"></span></template>
                       <span class="fname">{{ entry.file.name }}</span>
                     </div>
                   </div>
@@ -3182,7 +3189,7 @@
                           <input v-model="state.inlineRenameValue" @keydown.enter.stop="commitInlineRename" @keydown.esc.stop="cancelInlineRename" @blur="commitInlineRename" v-focus />
                         </div>
                         <div v-else class="tile-name">
-                          <span v-if="state.files.get(p).tags[0]" class="swatch" :style="{ background: tagMeta(state.files.get(p).tags[0]).var }"></span>
+                          <span v-for="t in orderedTags(state.files.get(p).tags)" :key="t" class="swatch" :style="{ background: tagMeta(t).var }"></span>
                           <span class="fname">{{ state.files.get(p).name }}</span>
                         </div>
                       </div>
@@ -3238,7 +3245,7 @@
               <span class="info-name">{{ activeFile.name }}</span>
               <span class="info-path">{{ shortenPath(activeFile.dir) }}</span>
               <span class="tag-pills">
-                <span v-for="t in activeFile.tags" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
+                <span v-for="t in orderedTags(activeFile.tags)" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
                 <span class="tag-pill add-tag" @click.stop="state.tagMenu.open = true; state.tagMenu.x = 300; state.tagMenu.y = 250">+ tag</span>
               </span>
             </div>
@@ -3369,7 +3376,7 @@
             <div class="info-name">{{ activeFile.name }}</div>
             <div class="info-path">{{ shortenPath(activeFile.dir) }}</div>
             <div class="tag-pills" style="margin-left:0">
-              <span v-for="t in activeFile.tags" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
+              <span v-for="t in orderedTags(activeFile.tags)" :key="t" class="tag-pill" :class="tagMeta(t).className">{{ t }}</span>
             </div>
           </div>
           <div class="info-main">

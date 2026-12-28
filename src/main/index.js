@@ -227,6 +227,9 @@ function buildAppMenu() {
             item('Reject', 'tag:reject', hasSel, '2'),
             item('Maybe', 'tag:maybe', hasSel, '3'),
             item('Published', 'tag:published', hasSel, '4'),
+            item('Longlist', 'tag:longlist', hasSel, '5'),
+            item('Shortlist', 'tag:shortlist', hasSel, '6'),
+            item('Finalist', 'tag:finalist', hasSel, '7'),
             { type: 'separator' },
             item('Clear Tags', 'tag:clear', hasSel, '0'),
           ],
@@ -310,11 +313,11 @@ app.whenReady().then(() => {
 
   ipcMain.handle('tag-file', async (_event, { filePath, tagName }) => {
     const row = await ensureTracked(database, filePath);
-    db.setTag(database, row.id, tagName); // one tag per file: replaces any previous
+    db.setTag(database, row.id, tagName); // replaces any tag of the same kind
     return { fileId: row.id, hash: row.hash, tags: db.getTagsForFile(database, row.id) };
   });
 
-  // Tags a whole selection at once: `action` is 'set' (replacing any other tag),
+  // Tags a whole selection at once: `action` is 'set' (replacing any tag of the same kind),
   // 'remove' or 'clear'. Files can fail individually, e.g. when they vanished:
   // resolves with { done: [{ filePath, tags }], failed: [{ filePath, error }] }.
   ipcMain.handle('tag-files', async (_event, { filePaths, action, tagName }) => {

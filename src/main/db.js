@@ -177,10 +177,16 @@ function addTag(db, fileId, tagName) {
   ).run(fileId, tag.id);
 }
 
-// Replaces all of the file's tags with tagName (one tag per file).
+// A file holds at most one stackable tag and at most one other (select, reject,
+// maybe). Attaches tagName, replacing the file's tag of the same kind.
+const STACKABLE_TAGS = ['published', 'longlist', 'shortlist', 'finalist'];
+
 function setTag(db, fileId, tagName) {
+  const stackable = STACKABLE_TAGS.includes(tagName);
   db.transaction(() => {
-    db.prepare('DELETE FROM file_tags WHERE file_id = ?').run(fileId);
+    for (const name of getTagsForFile(db, fileId)) {
+      if (STACKABLE_TAGS.includes(name) === stackable) removeTag(db, fileId, name);
+    }
     addTag(db, fileId, tagName);
   })();
 }
