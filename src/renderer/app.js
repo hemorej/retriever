@@ -32,14 +32,6 @@
     return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
       d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   }
-  function fmtElapsed(ms) {
-    const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-    if (s < 60) return `${s} second${s === 1 ? '' : 's'} ago`;
-    const m = Math.round(s / 60);
-    if (m < 60) return `${m} minute${m === 1 ? '' : 's'} ago`;
-    const h = Math.round(m / 60);
-    return `${h} hour${h === 1 ? '' : 's'} ago`;
-  }
   // Runs the async fn over items, at most `max` at a time.
   async function eachLimit(items, max, fn) {
     const queue = [...items];
@@ -801,10 +793,16 @@
         const counts = { added: 0, removed: 0, lost: 0, moved: 0 };
         let errored = false;
         const fresh = [];
+        const gone = new Set();
+        const lost = new Set();
         for (const evt of batch) {
           if (evt.type === 'error') errored = true;
-          applyFsEvent(evt, counts, fresh);
+          applyFsEvent(evt, counts, fresh, gone, lost);
         }
+        if (gone.size) forgetDeleted(gone);
+        // A rename is 'lost', then 'moved' once the file was hashed: leave the
+        // selection and viewer alone until then, so they can follow the file.
+        if (lost.size) setTimeout(forgetDeleted, 1000, lost);
         if (fresh.length) {
           for (const p of fresh) state.newPaths.add(p);
           setTimeout(() => { for (const p of fresh) state.newPaths.delete(p); }, 3000);
@@ -836,7 +834,7 @@
         if (!tab || !tab.rootDir) return;
         tab.expandedFolders = Array.from(state.expandedFolders);
         tab.expandedGroups = Array.from(state.expandedGroups);
-        if (state.files.size === 0) return;
+        if (state.files.size === 0 && scanning) return; // not listed yet
         tabSnapshots.set(tab.rootDir, Array.from(state.files.values(), (f) => ({ path: f.path, size: f.size, mtimeMs: f.mtimeMs })));
       }
       // While a scan seeded from a snapshot is in flight: seededPaths is
@@ -900,7 +898,7 @@
       // the cover of a collapsed group standing in for its members.
       function canNote(p) {
         if (!p || state.selection.length > 1) return false;
-        return !state.groups.some((g) => g.keyPath === p && !state.expandedGroups.has(g.id));
+        return !state.groups.some((g) => groupCover(g) === p && !state.expandedGroups.has(g.id));
       }
       // Notes at their last known locations, so that tiles painted from a
       // snapshot have them before the scan gets there. Newer events win.
@@ -918,6 +916,7 @@
       function noteDeparture(p, movedTo) {
         const f = state.files.get(p);
         if (f) departed.set(p, { size: f.size, mtimeMs: f.mtimeMs, at: Date.now(), movedTo });
+        else if (movedTo && departed.has(p)) departed.get(p).movedTo = movedTo;
       }
       // The current path of a file. A rename outside the app can show up as a
       // removal and an unrelated add, in either order, so give it some time.
@@ -925,12 +924,10 @@
         for (let tries = 0; tries < 20; tries += 1) {
           const f = state.files.get(p);
           const gone = departed.get(p);
-          if (f ? !f.lost : !gone) return p;
-          if (gone && gone.movedTo) return locateFile(gone.movedTo);
-          if (gone && !f) {
-            const same = allFiles.value.filter((o) => !o.lost && o.addedAt > gone.at - 1000 && o.size === gone.size && o.mtimeMs === gone.mtimeMs);
-            if (same.length === 1) return same[0].path;
-          }
+          if (f || !gone) return p;
+          if (gone.movedTo) return locateFile(gone.movedTo);
+          const same = allFiles.value.filter((o) => o.addedAt > gone.at - 1000 && o.size === gone.size && o.mtimeMs === gone.mtimeMs);
+          if (same.length === 1) return same[0].path;
           await new Promise((resolve) => setTimeout(resolve, 250));
         }
         return p;
@@ -948,7 +945,7 @@
           const p = await locateFile(from);
           const f = state.files.get(p);
           const knownId = (f && f.noteId) || noteId || null;
-          const candidates = f ? allFiles.value.filter((o) => o.size === f.size && o.path !== p && !o.lost).map((o) => o.path) : [];
+          const candidates = f ? allFiles.value.filter((o) => o.size === f.size && o.path !== p).map((o) => o.path) : [];
           const res = await window.retriever.setNote(p, body, knownId, candidates);
           flushFsEvents(); // events sent before this reply must not undo it
           if (!res.noteId) state.notes.delete(knownId);
@@ -996,8 +993,17 @@
         };
       }
 
-      // `fresh` collects files that appeared live, as opposed to in a scan.
-      function applyFsEvent(evt, counts, fresh) {
+      // Takes a Set, so that a batch filters the selection only once.
+      function forgetDeleted(gone) {
+        for (const p of gone) if (state.files.has(p)) gone.delete(p); // back again
+        for (const p of gone) dropFromCompare(p);
+        const viewing = state.viewMode === 'viewer' && gone.has(activePath.value);
+        state.selection = state.selection.filter((p) => !gone.has(p));
+        if (viewing && !compareMode.value) backToGrid();
+      }
+      // `fresh` collects files that appeared live, as opposed to in a scan;
+      // `gone` those that were deleted, `lost` those that may have been renamed.
+      function applyFsEvent(evt, counts, fresh, gone, lost) {
         if (evt.type === 'added') {
           if (!isImagePath(evt.filePath)) return;
           const already = state.files.get(evt.filePath);
@@ -1016,7 +1022,7 @@
           state.files.set(evt.filePath, {
             path: evt.filePath, name: basename(evt.filePath), dir: dirname(evt.filePath),
             tags: persistedTags[evt.filePath] ? [...persistedTags[evt.filePath]] : [],
-            lost: false, lostAt: null, addedAt: Date.now(),
+            addedAt: Date.now(),
             info: null, dims: null, size: evt.size, mtimeMs: evt.mtimeMs,
           });
           setFileNote(evt.filePath, evt.noteId, evt.note);
@@ -1036,7 +1042,9 @@
           reloadGroups();
         } else if (evt.type === 'note') {
           setFileNote(evt.filePath, evt.noteId, evt.note);
-        } else if (evt.type === 'removed') {
+        } else if (evt.type === 'removed' || evt.type === 'lost') {
+          // 'lost' is a tracked file: the catalog keeps its row in case it was
+          // moved, but either way it's gone from here, so the tile goes too.
           noteDeparture(evt.filePath);
           state.files.delete(evt.filePath);
           const renamedTo = pendingRenames.get(evt.filePath);
@@ -1046,19 +1054,15 @@
             if (i !== -1) state.selection[i] = renamedTo;
             renameInCompare(evt.filePath, renamedTo);
           } else {
-            dropFromCompare(evt.filePath);
+            (evt.type === 'lost' ? lost : gone).add(evt.filePath);
           }
-          counts.removed += 1;
-        } else if (evt.type === 'lost') {
-          const f = state.files.get(evt.filePath);
-          noteDeparture(evt.filePath);
-          if (f) { f.lost = true; f.lostAt = Date.now(); }
-          counts.lost += 1;
+          counts[evt.type] += 1;
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
-          if (!prev && !scanning) fresh.push(evt.filePath);
-          const meta = prev || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
+          const known = prev || state.files.get(evt.filePath); // the new path's 'added' can come first
+          if (!known && !scanning && !departed.has(evt.from)) fresh.push(evt.filePath);
+          const meta = known || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
           noteDeparture(evt.from, evt.filePath);
           if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
           state.files.delete(evt.from);
@@ -1067,8 +1071,6 @@
           meta.dir = dirname(evt.filePath);
           meta.size = evt.size;
           meta.mtimeMs = evt.mtimeMs;
-          meta.lost = false;
-          meta.lostAt = null;
           // A fresh scan has no entry for the old path, and the tag snapshot
           // (persistedTags) was read before the row was re-attached — so take
           // the tags the main process just read from the db.
@@ -1093,7 +1095,9 @@
           applyPersistedTags(); // catch files that landed before hydrateTags resolved
           if (seededPaths) {
             for (const p of seededPaths) {
-              if (!confirmedPaths.has(p)) state.files.delete(p);
+              if (confirmedPaths.has(p)) continue;
+              noteDeparture(p);
+              if (state.files.delete(p)) gone.add(p);
             }
             seededPaths = null;
             confirmedPaths = null;
@@ -1171,7 +1175,7 @@
         return m;
       });
       const groupById = computed(() => new Map(state.groups.map((g) => [g.id, g])));
-      const groupByKey = computed(() => new Map(state.groups.map((g) => [g.keyPath, g])));
+      const groupByKey = computed(() => new Map(state.groups.map((g) => [groupCover(g), g])));
 
       const allFiles = computed(() => Array.from(state.files.values()));
 
@@ -1275,6 +1279,10 @@
       // a Set makes that O(1) instead of scanning the selection each time.
       const selectionSet = computed(() => new Set(state.selection));
 
+      // The key file, or another member while the group still lists a deleted one.
+      function groupCover(g) {
+        return state.files.has(g.keyPath) ? g.keyPath : g.memberPaths.find((p) => state.files.has(p)) || g.keyPath;
+      }
       const gridEntries = computed(() => {
         const entries = [];
         const seen = new Set();
@@ -1289,10 +1297,11 @@
             const expanded = state.expandedGroups.has(gid);
             const members = expanded ? g.memberPaths.filter((p) => state.files.get(p)) : null;
             // A collapsed group's cover is a mosaic of up to four members, key file first.
-            const cover = state.files.get(g.keyPath) || f;
+            const cover = groupCover(g);
             const coverPaths = expanded ? null
-              : [cover.path, ...g.memberPaths.filter((p) => p !== cover.path && state.files.has(p))].slice(0, 4);
-            entries.push({ type: 'group', group: g, coverPaths, expanded, members });
+              : [cover, ...g.memberPaths.filter((p) => p !== cover && state.files.has(p))].slice(0, 4);
+            const count = g.memberPaths.filter((p) => state.files.has(p)).length;
+            entries.push({ type: 'group', group: g, cover, coverPaths, expanded, members, count });
           } else {
             entries.push({ type: 'file', file: f });
           }
@@ -1408,7 +1417,7 @@
       }
 
       function ensureRowVisible(path) {
-        let idx = gridEntries.value.findIndex((e) => (e.type === 'file' ? e.file.path : e.group.keyPath) === path);
+        let idx = gridEntries.value.findIndex((e) => (e.type === 'file' ? e.file.path : e.cover) === path);
         if (idx === -1) idx = gridEntries.value.findIndex((e) => e.expanded && e.members.includes(path));
         if (idx === -1 || !gridAreaEl.value) return;
         const row = gridLayout.value.rows[idx];
@@ -1429,7 +1438,7 @@
         const order = [];
         for (const e of gridEntries.value) {
           if (e.expanded) for (const p of e.members) order.push(p);
-          else order.push(e.type === 'group' ? e.group.keyPath : e.file.path);
+          else order.push(e.type === 'group' ? e.cover : e.file.path);
         }
         return order;
       });
@@ -1679,7 +1688,7 @@
         state.groups = state.groups.filter((x) => !mergeIds.includes(x.id));
         mergeIds.forEach(forgetExpansion);
         // Files now inside a collapsed group have no tile of their own to stay selected.
-        if (!state.expandedGroups.has(gid)) selectSingle(g.keyPath);
+        if (!state.expandedGroups.has(gid)) selectSingle(groupCover(g));
         window.retriever.addToGroup(gid, added, mergeIds).catch((e) => { toast(e.message, 'error'); reloadGroups(); });
         return true;
       }
@@ -1854,8 +1863,8 @@
           const moved = r.done.length;
           if (mode === 'move' && moved) {
             state.selection = [];
-            // Don't wait on the watcher: it can miss events, and a tagged file
-            // would linger as a "lost" tile although we know where it went.
+            // Don't wait on the watcher: it can miss events, and we know
+            // where these went.
             flushFsEvents();
             for (const p of r.sources) {
               noteDeparture(p);
@@ -1944,7 +1953,6 @@
 
       async function revealInFinder(p) { await window.retriever.revealInFinder(p); }
       function openPrivacySettings() { window.retriever.openPrivacySettings(); }
-      function openContainingFolder(p) { window.retriever.openFolder(p); }
 
       // ---------- context menu ----------
       function openFileContextMenu(e, p) {
@@ -1985,11 +1993,18 @@
         const paths = state.fileDeleteDialog.paths;
         state.fileDeleteDialog.open = false;
         if (!paths.length) return;
+        const trashed = [];
         for (const p of paths) {
           try {
             await window.retriever.trashPath(p);
-            dropFromCompare(p);
+            trashed.push(p);
           } catch (e) { toast(e.message, 'error'); }
+        }
+        flushFsEvents();
+        for (const p of trashed) {
+          noteDeparture(p);
+          state.files.delete(p);
+          dropFromCompare(p);
         }
         toast(`Moved ${paths.length} file${paths.length === 1 ? '' : 's'} to Trash`);
         const deleted = new Set(paths);
@@ -2237,7 +2252,7 @@
       // the file changed (which clears info and dims).
       watch(() => {
         const f = activeFile.value;
-        return f && !f.lost && (!f.info || !f.dims) ? `${f.path}:${f.mtimeMs}` : null;
+        return f && (!f.info || !f.dims) ? `${f.path}:${f.mtimeMs}` : null;
       }, async (key) => {
         if (!key) return;
         const f = activeFile.value;
@@ -2290,7 +2305,7 @@
             seededPaths.add(s.path);
             state.files.set(s.path, {
               path: s.path, name: basename(s.path), dir: dirname(s.path),
-              tags: [], lost: false, lostAt: null, addedAt: 0,
+              tags: [], addedAt: 0,
               info: null, dims: null, size: s.size, mtimeMs: s.mtimeMs,
             });
           }
@@ -2308,16 +2323,15 @@
         hydrateTags();
         hydrateGroups();
       }
-      // Force a fresh scan of the active tab's root: drops the in-memory
-      // snapshot (so nothing stale is pre-seeded), restarts the watcher — which
+      // Force a fresh scan of the active tab's root: keeps the grid seeded from the
+      // last listing (stale entries drop on 'ready'), restarts the watcher — which
       // re-lists every file, re-hashes files matching lost rows to re-attach
-      // moved/renamed tags, and marks tracked rows whose file is gone as lost.
+      // moved/renamed tags, and marks tracked rows whose file is gone as lost in the catalog.
       async function refreshFolder() {
         const tab = activeTab.value;
         if (!tab || !tab.rootDir) return;
         tab.folderFilter = state.folderFilter;
         snapshotCurrentTab(tab); // activateTab restores expansion from the tab
-        tabSnapshots.delete(tab.rootDir);
         state.gridThumbs.clear();
         toast('Rescanning folder…', 'notice');
         await activateTab(tab);
@@ -2718,7 +2732,7 @@
           if (!gid || state.expandedGroups.has(gid) === expand) return;
           toggleExpand(gid);
           // A collapsed group is represented by its key file.
-          if (!expand) selectSingle(groupById.value.get(gid).keyPath);
+          if (!expand) selectSingle(groupCover(groupById.value.get(gid)));
           nextTick(() => ensureRowVisible(activePath.value));
           return;
         }
@@ -2940,7 +2954,7 @@
       }
 
       return {
-        state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate, fmtElapsed,
+        state, activeTab, watchingCount, shortenPath, fileUrl, fmtBytes, fmtDate,
         TAGS, tagMeta, orderedTags, extname, basename, stripExt,
         chooseFolder, useDefaultFolder, beginWatch, refreshFolder,
         groupMembership, groupById, allFiles, tagCounts, tagStateRows, toggleTagState, groupStateRows, toggleGroupState, typeCounts, sortedFiles,
@@ -2954,7 +2968,7 @@
         applyTagToSelection, clearTagsForSelection, pickFromTagMenu,
         onTileDragStart, transferFilesTo, answerConflict, rotateSelection, saveRotationsToDisk, groupSelection, ungroup, toggleExpand, addSelectionToGroup, removeSelectionFromGroup, groupSelectionAction,
         duplicateFiles, startInlineRename, commitInlineRename, cancelInlineRename, commitMassRename, revealInFinder,
-        openPrivacySettings, openContainingFolder,
+        openPrivacySettings,
         moveOrCopySelection, stripMetadataForSelection, openSelectionInEditor, commitOpenInEditor,
         openFileContextMenu, handleContextAction, confirmFileDelete, commitFileDelete,
         openFolderContextMenu, handleFolderContextAction, commitFolderRename, commitFileRename, commitFolderDelete,
@@ -3202,7 +3216,7 @@
                      <span @click="ungroup(entry.group.id)">ungroup</span>
                    </div>
                    <div class="group-band">
-                    <span class="group-count">{{ entry.group.memberPaths.length }} images</span>
+                    <span class="group-count">{{ entry.count }} images</span>
                     <div class="tile-grid" :style="{ '--row-h': 'auto', '--cols': Math.min(entry.members.length, 6) }">
                       <div v-for="p in entry.members" :key="p" class="tile" draggable="true" @dragstart="onTileDragStart($event, p)"
                            :class="{ selected: selectionSet.has(p) }" @click="onTileClick($event, p)" @dblclick="openViewer(p)" @contextmenu="openFileContextMenu($event, p)">
@@ -3222,7 +3236,7 @@
                   </div>
                   </div>
 
-                  <div v-else class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.group.keyPath)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.group.keyPath) }" @click="onTileClick($event, entry.group.keyPath)" @contextmenu="openFileContextMenu($event, entry.group.keyPath)">
+                  <div v-else class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.cover)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.cover) }" @click="onTileClick($event, entry.cover)" @contextmenu="openFileContextMenu($event, entry.cover)">
                     <div class="tile-stack">
                       <div class="stack-card">
                         <div class="layer layer1"></div>
@@ -3233,7 +3247,7 @@
                           </div>
                         </div>
                         <span v-if="entry.group.memberPaths.some(noteOf)" class="note-dot"></span>
-                        <div class="stack-pill" @click.stop="toggleExpand(entry.group.id)">▸ {{ entry.group.memberPaths.length }}</div>
+                        <div class="stack-pill" @click.stop="toggleExpand(entry.group.id)">▸ {{ entry.count }}</div>
                       </div>
                     </div>
                     <div class="tile-group-name">{{ entry.group.name }} ⌗</div>
@@ -3339,26 +3353,7 @@
             <div class="tree-receipt"><div>{{ state.receipt.line1 }}</div><div class="delta">{{ state.receipt.line2 }}</div></div>
           </div>
 
-          <template v-if="activeFile && activeFile.lost">
-            <div class="grid-area">
-              <div class="state-pane">
-                <div class="state-caption">Selected file vanished</div>
-                <div class="state-body tight">
-                  <div class="hatched-well">moved or deleted on disk</div>
-                  <div class="state-copy">
-                    <span class="hl">{{ activeFile.name }}</span> left this folder {{ fmtElapsed(activeFile.lostAt) }}.
-                    <template v-if="groupMembership.get(activeFile.path)"> Its tags and its place in <span class="accent">{{ groupById.get(groupMembership.get(activeFile.path)).name }}</span> are held for 30 days.</template>
-                    <template v-else> Its tags are held for 30 days.</template>
-                  </div>
-                  <div class="state-actions" style="margin-top:auto">
-                    <div class="btn-ghost" @click="openContainingFolder(activeFile.path)">Find it</div>
-                    <div class="btn-ghost" @click="state.files.delete(activeFile.path); backToGrid()">Forget</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </template>
-          <template v-else-if="compareMode">
+          <template v-if="compareMode">
             <div class="viewer-body">
               <div class="viewer-compare-grid" :style="{ gridTemplateColumns: 'repeat(' + compareGridDims.cols + ', 1fr)', gridTemplateRows: 'repeat(' + compareGridDims.rows + ', 1fr)' }">
                 <div class="viewer-compare-cell" v-for="p in state.comparePaths" :key="p" :class="{ targeted: state.selection.length === 1 && state.selection[0] === p }" @click="exitCompareToSingle(p)" @contextmenu="openFileContextMenu($event, p)" :title="p">
@@ -3396,7 +3391,7 @@
             <div class="info-path">Click a tile to view it full-size · esc to exit compare</div>
           </div>
         </div>
-        <div class="info-strip viewer" v-else-if="activeFile && !activeFile.lost">
+        <div class="info-strip viewer" v-else-if="activeFile">
           <div style="display:flex;flex-direction:column;gap:6px;min-width:250px">
             <div class="info-name">{{ activeFile.name }}</div>
             <div class="info-path">{{ shortenPath(activeFile.dir) }}</div>
