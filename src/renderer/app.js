@@ -834,7 +834,7 @@
         if (!tab || !tab.rootDir) return;
         tab.expandedFolders = Array.from(state.expandedFolders);
         tab.expandedGroups = Array.from(state.expandedGroups);
-        if (state.files.size === 0) return;
+        if (state.files.size === 0 && scanning) return; // not listed yet
         tabSnapshots.set(tab.rootDir, Array.from(state.files.values(), (f) => ({ path: f.path, size: f.size, mtimeMs: f.mtimeMs })));
       }
       // While a scan seeded from a snapshot is in flight: seededPaths is
