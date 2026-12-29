@@ -794,11 +794,15 @@
         let errored = false;
         const fresh = [];
         const gone = new Set();
+        const lost = new Set();
         for (const evt of batch) {
           if (evt.type === 'error') errored = true;
-          applyFsEvent(evt, counts, fresh, gone);
+          applyFsEvent(evt, counts, fresh, gone, lost);
         }
         if (gone.size) forgetDeleted(gone);
+        // A rename is 'lost', then 'moved' once the file was hashed: leave the
+        // selection and viewer alone until then, so they can follow the file.
+        if (lost.size) setTimeout(forgetDeleted, 1000, lost);
         if (fresh.length) {
           for (const p of fresh) state.newPaths.add(p);
           setTimeout(() => { for (const p of fresh) state.newPaths.delete(p); }, 3000);
@@ -991,14 +995,15 @@
 
       // Takes a Set, so that a batch filters the selection only once.
       function forgetDeleted(gone) {
+        for (const p of gone) if (state.files.has(p)) gone.delete(p); // back again
         const viewing = state.viewMode === 'viewer' && gone.has(activePath.value);
         for (const p of gone) dropFromCompare(p);
         state.selection = state.selection.filter((p) => !gone.has(p));
         if (viewing && !compareMode.value) backToGrid();
       }
       // `fresh` collects files that appeared live, as opposed to in a scan;
-      // `gone` those that were deleted.
-      function applyFsEvent(evt, counts, fresh, gone) {
+      // `gone` those that were deleted, `lost` those that may have been renamed.
+      function applyFsEvent(evt, counts, fresh, gone, lost) {
         if (evt.type === 'added') {
           if (!isImagePath(evt.filePath)) return;
           const already = state.files.get(evt.filePath);
@@ -1049,7 +1054,7 @@
             if (i !== -1) state.selection[i] = renamedTo;
             renameInCompare(evt.filePath, renamedTo);
           } else {
-            gone.add(evt.filePath);
+            (evt.type === 'lost' ? lost : gone).add(evt.filePath);
           }
           counts[evt.type] += 1;
         } else if (evt.type === 'moved') {
