@@ -2308,8 +2308,8 @@
         hydrateTags();
         hydrateGroups();
       }
-      // Force a fresh scan of the active tab's root: drops the in-memory
-      // snapshot (so nothing stale is pre-seeded), restarts the watcher — which
+      // Force a fresh scan of the active tab's root: keeps the grid seeded from the
+      // last listing (stale entries drop on 'ready'), restarts the watcher — which
       // re-lists every file, re-hashes files matching lost rows to re-attach
       // moved/renamed tags, and marks tracked rows whose file is gone as lost.
       async function refreshFolder() {
@@ -2317,7 +2317,6 @@
         if (!tab || !tab.rootDir) return;
         tab.folderFilter = state.folderFilter;
         snapshotCurrentTab(tab); // activateTab restores expansion from the tab
-        tabSnapshots.delete(tab.rootDir);
         state.gridThumbs.clear();
         toast('Rescanning folder…', 'notice');
         await activateTab(tab);
