@@ -793,10 +793,12 @@
         const counts = { added: 0, removed: 0, lost: 0, moved: 0 };
         let errored = false;
         const fresh = [];
+        const gone = new Set();
         for (const evt of batch) {
           if (evt.type === 'error') errored = true;
-          applyFsEvent(evt, counts, fresh);
+          applyFsEvent(evt, counts, fresh, gone);
         }
+        if (gone.size) forgetDeleted(gone);
         if (fresh.length) {
           for (const p of fresh) state.newPaths.add(p);
           setTimeout(() => { for (const p of fresh) state.newPaths.delete(p); }, 3000);
@@ -987,14 +989,16 @@
         };
       }
 
-      // `fresh` collects files that appeared live, as opposed to in a scan.
-      function forgetDeleted(p) {
-        const viewing = state.viewMode === 'viewer' && activePath.value === p;
-        dropFromCompare(p);
-        state.selection = state.selection.filter((x) => x !== p);
+      // Takes a Set, so that a batch filters the selection only once.
+      function forgetDeleted(gone) {
+        const viewing = state.viewMode === 'viewer' && gone.has(activePath.value);
+        for (const p of gone) dropFromCompare(p);
+        state.selection = state.selection.filter((p) => !gone.has(p));
         if (viewing && !compareMode.value) backToGrid();
       }
-      function applyFsEvent(evt, counts, fresh) {
+      // `fresh` collects files that appeared live, as opposed to in a scan;
+      // `gone` those that were deleted.
+      function applyFsEvent(evt, counts, fresh, gone) {
         if (evt.type === 'added') {
           if (!isImagePath(evt.filePath)) return;
           const already = state.files.get(evt.filePath);
@@ -1045,7 +1049,7 @@
             if (i !== -1) state.selection[i] = renamedTo;
             renameInCompare(evt.filePath, renamedTo);
           } else {
-            forgetDeleted(evt.filePath);
+            gone.add(evt.filePath);
           }
           counts[evt.type] += 1;
         } else if (evt.type === 'moved') {
@@ -1978,14 +1982,18 @@
         const paths = state.fileDeleteDialog.paths;
         state.fileDeleteDialog.open = false;
         if (!paths.length) return;
+        const trashed = [];
         for (const p of paths) {
           try {
             await window.retriever.trashPath(p);
-            flushFsEvents();
-            noteDeparture(p);
-            state.files.delete(p);
-            dropFromCompare(p);
+            trashed.push(p);
           } catch (e) { toast(e.message, 'error'); }
+        }
+        flushFsEvents();
+        for (const p of trashed) {
+          noteDeparture(p);
+          state.files.delete(p);
+          dropFromCompare(p);
         }
         toast(`Moved ${paths.length} file${paths.length === 1 ? '' : 's'} to Trash`);
         const deleted = new Set(paths);
