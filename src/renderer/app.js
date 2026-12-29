@@ -1095,7 +1095,9 @@
           applyPersistedTags(); // catch files that landed before hydrateTags resolved
           if (seededPaths) {
             for (const p of seededPaths) {
-              if (!confirmedPaths.has(p)) state.files.delete(p);
+              if (confirmedPaths.has(p)) continue;
+              noteDeparture(p);
+              if (state.files.delete(p)) gone.add(p);
             }
             seededPaths = null;
             confirmedPaths = null;
