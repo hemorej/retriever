@@ -996,8 +996,8 @@
       // Takes a Set, so that a batch filters the selection only once.
       function forgetDeleted(gone) {
         for (const p of gone) if (state.files.has(p)) gone.delete(p); // back again
-        const viewing = state.viewMode === 'viewer' && gone.has(activePath.value);
         for (const p of gone) dropFromCompare(p);
+        const viewing = state.viewMode === 'viewer' && gone.has(activePath.value);
         state.selection = state.selection.filter((p) => !gone.has(p));
         if (viewing && !compareMode.value) backToGrid();
       }
