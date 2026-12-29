@@ -898,7 +898,7 @@
       // the cover of a collapsed group standing in for its members.
       function canNote(p) {
         if (!p || state.selection.length > 1) return false;
-        return !state.groups.some((g) => g.keyPath === p && !state.expandedGroups.has(g.id));
+        return !state.groups.some((g) => groupCover(g) === p && !state.expandedGroups.has(g.id));
       }
       // Notes at their last known locations, so that tiles painted from a
       // snapshot have them before the scan gets there. Newer events win.
@@ -1175,7 +1175,7 @@
         return m;
       });
       const groupById = computed(() => new Map(state.groups.map((g) => [g.id, g])));
-      const groupByKey = computed(() => new Map(state.groups.map((g) => [g.keyPath, g])));
+      const groupByKey = computed(() => new Map(state.groups.map((g) => [groupCover(g), g])));
 
       const allFiles = computed(() => Array.from(state.files.values()));
 
@@ -1279,6 +1279,10 @@
       // a Set makes that O(1) instead of scanning the selection each time.
       const selectionSet = computed(() => new Set(state.selection));
 
+      // The key file, or another member while the group still lists a deleted one.
+      function groupCover(g) {
+        return state.files.has(g.keyPath) ? g.keyPath : g.memberPaths.find((p) => state.files.has(p)) || g.keyPath;
+      }
       const gridEntries = computed(() => {
         const entries = [];
         const seen = new Set();
@@ -1293,11 +1297,11 @@
             const expanded = state.expandedGroups.has(gid);
             const members = expanded ? g.memberPaths.filter((p) => state.files.get(p)) : null;
             // A collapsed group's cover is a mosaic of up to four members, key file first.
-            const cover = state.files.get(g.keyPath) || f;
+            const cover = groupCover(g);
             const coverPaths = expanded ? null
-              : [cover.path, ...g.memberPaths.filter((p) => p !== cover.path && state.files.has(p))].slice(0, 4);
+              : [cover, ...g.memberPaths.filter((p) => p !== cover && state.files.has(p))].slice(0, 4);
             const count = g.memberPaths.filter((p) => state.files.has(p)).length;
-            entries.push({ type: 'group', group: g, coverPaths, expanded, members, count });
+            entries.push({ type: 'group', group: g, cover, coverPaths, expanded, members, count });
           } else {
             entries.push({ type: 'file', file: f });
           }
@@ -1413,7 +1417,7 @@
       }
 
       function ensureRowVisible(path) {
-        let idx = gridEntries.value.findIndex((e) => (e.type === 'file' ? e.file.path : e.group.keyPath) === path);
+        let idx = gridEntries.value.findIndex((e) => (e.type === 'file' ? e.file.path : e.cover) === path);
         if (idx === -1) idx = gridEntries.value.findIndex((e) => e.expanded && e.members.includes(path));
         if (idx === -1 || !gridAreaEl.value) return;
         const row = gridLayout.value.rows[idx];
@@ -1434,7 +1438,7 @@
         const order = [];
         for (const e of gridEntries.value) {
           if (e.expanded) for (const p of e.members) order.push(p);
-          else order.push(e.type === 'group' ? e.group.keyPath : e.file.path);
+          else order.push(e.type === 'group' ? e.cover : e.file.path);
         }
         return order;
       });
@@ -1684,7 +1688,7 @@
         state.groups = state.groups.filter((x) => !mergeIds.includes(x.id));
         mergeIds.forEach(forgetExpansion);
         // Files now inside a collapsed group have no tile of their own to stay selected.
-        if (!state.expandedGroups.has(gid)) selectSingle(g.keyPath);
+        if (!state.expandedGroups.has(gid)) selectSingle(groupCover(g));
         window.retriever.addToGroup(gid, added, mergeIds).catch((e) => { toast(e.message, 'error'); reloadGroups(); });
         return true;
       }
@@ -2728,7 +2732,7 @@
           if (!gid || state.expandedGroups.has(gid) === expand) return;
           toggleExpand(gid);
           // A collapsed group is represented by its key file.
-          if (!expand) selectSingle(groupById.value.get(gid).keyPath);
+          if (!expand) selectSingle(groupCover(groupById.value.get(gid)));
           nextTick(() => ensureRowVisible(activePath.value));
           return;
         }
@@ -3232,7 +3236,7 @@
                   </div>
                   </div>
 
-                  <div v-else class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.group.keyPath)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.group.keyPath) }" @click="onTileClick($event, entry.group.keyPath)" @contextmenu="openFileContextMenu($event, entry.group.keyPath)">
+                  <div v-else class="tile" draggable="true" @dragstart="onTileDragStart($event, entry.cover)" :style="tileGridPosition(i)" :class="{ 'box-pad': rowHasBox(i), selected: selectionSet.has(entry.cover) }" @click="onTileClick($event, entry.cover)" @contextmenu="openFileContextMenu($event, entry.cover)">
                     <div class="tile-stack">
                       <div class="stack-card">
                         <div class="layer layer1"></div>
