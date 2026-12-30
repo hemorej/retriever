@@ -211,7 +211,9 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     } catch {
       return; // vanished between the event and the stat; unlink will follow
     }
-    const candidates = db.getLostBySize(database, size);
+    // A path with a row of its own can't take a lost one too (paths are unique),
+    // even when an identical copy of it has been lost.
+    const candidates = db.getByPath(database, filePath) ? [] : db.getLostBySize(database, size);
 
     // A hash failure (file mid-write, EMFILE, vanished) must never swallow the
     // file: fall through and report it as a plain added file.
