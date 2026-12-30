@@ -98,6 +98,8 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   // pre-lost path here, keyed by row id, so a matching 'add' can report a
   // real `from` in its 'moved' event instead of null.
   const lastKnownPath = new Map();
+  // Paths reported lost ahead of their unlink event (see loseRenamedRow).
+  const reportedLost = new Set();
 
   // A rename of a tracked file can reach us as add(new) BEFORE unlink(old).
   // At add time nothing is lost yet, so the new path is reported as a plain
@@ -193,17 +195,15 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     for (const filePath of missing) {
       const row = db.getByPath(database, filePath);
       if (!row || fs.existsSync(filePath)) continue; // moved on, or back again, while we were checking
-      lastKnownPath.set(row.id, filePath);
-      db.markLost(database, filePath);
-      onEvent({ type: 'lost', filePath, fileId: row.id });
+      loseRow(row.id, filePath);
       // Renamed while unwatched: the scan may already have reported the new name.
       await rematchRecentAdd(row, filePath);
-      noteDeparture(row.id, filePath);
     }
   }
 
   async function handleAdd(filePath, stats) {
     if (!isImage(filePath)) return;
+    reportedLost.delete(filePath); // back again
 
     let size, mtimeMs;
     try {
@@ -221,24 +221,55 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     if (candidates.length) {
       try { hash = await limitHash(() => hashFile(filePath)); } catch { hash = null; }
     }
+    if (hash !== null) await loseRenamedRow(hash, filePath);
     if (closed) return;
-    for (const candidate of candidates) {
-      if (hash !== null && hash === candidate.hash) {
-        const from = lastKnownPath.get(candidate.id) ?? candidate.path;
-        lastKnownPath.delete(candidate.id);
-        db.reattachPath(database, candidate.id, filePath, mtimeMs);
-        onEvent({
-          type: 'moved', filePath, from, fileId: candidate.id, size, mtimeMs,
-          tags: db.getTagsForFile(database, candidate.id), ...noteFields(filePath, size, mtimeMs),
-        });
-        return;
-      }
+    const row = hash === null ? null : findLostRow(hash, filePath);
+    if (row) {
+      const from = lastKnownPath.get(row.id) ?? null;
+      lastKnownPath.delete(row.id);
+      db.reattachPath(database, row.id, filePath, mtimeMs);
+      onEvent({
+        type: 'moved', filePath, from, fileId: row.id, size, mtimeMs,
+        tags: db.getTagsForFile(database, row.id), ...noteFields(filePath, size, mtimeMs),
+      });
+      return;
     }
 
     expireRecentAdds();
     recentAdds.delete(filePath); // re-adding moves it to the end
     recentAdds.set(filePath, { size, mtimeMs, at: Date.now() });
     onEvent({ type: 'added', filePath, size, mtimeMs, tracked: false, ...noteFields(filePath, size, mtimeMs) });
+  }
+
+  // The new name of a renamed file can arrive before the old one's unlink. With
+  // an identical copy already lost, the new name would take the copy's row, so
+  // mark the renamed file's own row lost now, making it the latest to go.
+  async function loseRenamedRow(hash, filePath) {
+    for (const { id, path: oldPath } of db.getAllByHash(database, hash)) {
+      if (!oldPath || oldPath === filePath || await isCopyOf(oldPath, filePath)) continue;
+      if (closed) return;
+      if (db.getById(database, id).path !== oldPath) continue; // its unlink came while we were checking
+      reportedLost.add(oldPath);
+      loseRow(id, oldPath);
+      return;
+    }
+  }
+
+  // The lost row a new file belongs to: the one last seen at that very path,
+  // otherwise the latest to go. Read after hashing, as rows may have been lost
+  // or claimed in the meantime.
+  function findLostRow(hash, filePath) {
+    if (db.getByPath(database, filePath)) return null;
+    const lost = db.getAllByHash(database, hash).filter((row) => !row.path);
+    return lost.find((row) => lastKnownPath.get(row.id) === filePath)
+      || lost.sort((a, b) => b.lost_at - a.lost_at)[0];
+  }
+
+  function loseRow(id, filePath) {
+    lastKnownPath.set(id, filePath);
+    db.markLost(database, filePath);
+    onEvent({ type: 'lost', filePath, fileId: id });
+    noteDeparture(id, filePath);
   }
 
   // Unlink-after-add half of a rename: find a just-reported untracked file with
@@ -250,6 +281,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       let hash;
       try { hash = await limitHash(() => hashFile(newPath)); } catch { continue; }
       if (closed) return;
+      if (db.getById(database, row.id).path) return; // claimed by another add meanwhile
       if (hash !== row.hash || db.getByPath(database, newPath)) continue;
       recentAdds.delete(newPath);
       lastKnownPath.delete(row.id);
@@ -282,18 +314,16 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     if (!isImage(filePath)) return;
 
     recentAdds.delete(filePath);
+    const alreadyReported = reportedLost.delete(filePath);
     // Delayed so that an editor's delete-and-rewrite save keeps its note.
     setTimeout(() => notes.forgetIfDeleted(database, rootDir, filePath), 5000);
     const row = db.getByPath(database, filePath);
     if (row && isUnmounted(filePath)) {
       onEvent({ type: 'lost', filePath, fileId: row.id }); // unavailable, but still tracked here
     } else if (row) {
-      lastKnownPath.set(row.id, filePath);
-      db.markLost(database, filePath);
-      onEvent({ type: 'lost', filePath, fileId: row.id });
+      loseRow(row.id, filePath);
       track(rematchRecentAdd(row, filePath).catch((err) => console.error('[watcher] rematch failed', err)));
-      noteDeparture(row.id, filePath);
-    } else {
+    } else if (!alreadyReported) {
       onEvent({ type: 'removed', filePath, tracked: false });
     }
   }
