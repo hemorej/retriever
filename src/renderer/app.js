@@ -178,14 +178,14 @@
   // needed after unmounting, when Vue drops emitted events.
   const NoteField = {
     props: {
-      path: String, text: String, noteId: Number, autofocus: Boolean,
+      path: String, text: String, autofocus: Boolean,
       unsaved: String, // text left over from a save that failed
-      save: Function, // (path, body, noteId) => the stored text, or null if that failed
+      save: Function, // (path, body) => the stored text, or null if that failed
       close: Function,
     },
     data() { return { draft: this.unsaved || this.text, saved: this.text }; },
     watch: {
-      // An outside update (e.g. from a copy) only replaces an untouched draft.
+      // An outside update only replaces an untouched draft.
       text(next) { if (this.draft.trim() === this.saved) this.draft = next; this.saved = next; },
       autofocus(on) { if (on) this.focus(); },
     },
@@ -209,7 +209,7 @@
         const body = this.draft.trim();
         if (this.sending && this.sending.body === body) return this.sending.done;
         if (body === this.saved) return Promise.resolve(true);
-        const done = this.save(this.path, body, this.noteId).then((stored) => {
+        const done = this.save(this.path, body).then((stored) => {
           if (this.sending === sending) this.sending = null;
           if (stored === null) return false;
           if (this.draft.trim() === body) this.draft = stored;
@@ -232,7 +232,7 @@
       // No time to wait for anything once the page is going away.
       saveOnExit() {
         const body = this.draft.trim();
-        if (body !== this.saved) window.retriever.setNote(this.path, body, this.noteId, []);
+        if (body !== this.saved) window.retriever.setNote(this.path, body);
       },
       revert(e) { this.draft = this.saved; e.target.blur(); },
     },
@@ -685,7 +685,6 @@
         draggingTabId: null,
         files: reactive(new Map()),
         groups: [],
-        notes: reactive(new Map()), // noteId -> text, shared by every copy of an image
         noteEditPath: null, // file whose note field was opened from the menu
         noteDrafts: reactive(new Map()), // path -> note text that couldn't be saved
         noteClearDialog: reactive({ open: false, path: null }),
@@ -886,13 +885,11 @@
       // ---------- notes ----------
       function noteOf(p) {
         const f = state.files.get(p);
-        return (f && state.notes.get(f.noteId)) || '';
+        return (f && f.note) || '';
       }
-      function setFileNote(p, noteId, note) {
-        if (noteId === undefined) return; // not known yet; a 'note' event may follow
+      function setFileNote(p, note) {
         const f = state.files.get(p);
-        if (f) f.noteId = noteId;
-        if (noteId) state.notes.set(noteId, note);
+        if (f) f.note = note;
       }
       // A note belongs to a single image: not to a multi-selection, and not to
       // the cover of a collapsed group standing in for its members.
@@ -906,7 +903,7 @@
         try {
           const all = await window.retriever.getAllNotes();
           for (const [p, f] of state.files) {
-            if (f.noteId === undefined && all[p]) setFileNote(p, all[p].noteId, all[p].note);
+            if (f.note === undefined && all[p]) f.note = all[p];
           }
         } catch { /* the scan reports them too */ }
       }
@@ -932,27 +929,23 @@
         }
         return p;
       }
-      // Saves run in order, so that each one knows the note the last created.
+      // Saves run in order, so that the last text typed wins.
       // Resolves with the stored text, or null if saving failed.
       let noteSaves = Promise.resolve();
-      function saveNote(p, body, noteId) {
-        const result = noteSaves.then(() => writeNote(p, body, noteId));
+      function saveNote(p, body) {
+        const result = noteSaves.then(() => writeNote(p, body));
         noteSaves = result;
         return result;
       }
-      async function writeNote(from, body, noteId) {
+      async function writeNote(from, body) {
         try {
           const p = await locateFile(from);
-          const f = state.files.get(p);
-          const knownId = (f && f.noteId) || noteId || null;
-          const candidates = f ? allFiles.value.filter((o) => o.size === f.size && o.path !== p).map((o) => o.path) : [];
-          const res = await window.retriever.setNote(p, body, knownId, candidates);
+          const note = await window.retriever.setNote(p, body);
           flushFsEvents(); // events sent before this reply must not undo it
-          if (!res.noteId) state.notes.delete(knownId);
-          setFileNote(p, res.noteId, res.note);
+          setFileNote(p, note);
           state.noteDrafts.delete(from);
-          if (res.merged) toast('This image already had a note — your text was added below it.', 'notice');
-          return res.note || '';
+          state.noteDrafts.delete(p);
+          return note;
         } catch (e) {
           state.noteDrafts.set(from, body);
           toast(`Couldn’t save the note: ${e.message}`, 'error');
@@ -971,7 +964,7 @@
       function commitNoteClear() {
         const p = state.noteClearDialog.path;
         state.noteClearDialog.open = false;
-        saveNote(p, '', (state.files.get(p) || {}).noteId);
+        saveNote(p, '');
       }
       function showNoteField(p) {
         return canNote(p) && !!(noteOf(p) || state.noteEditPath === p || state.noteDrafts.has(p));
@@ -1001,6 +994,97 @@
         state.selection = state.selection.filter((p) => !gone.has(p));
         if (viewing && !compareMode.value) backToGrid();
       }
+      // Carries whatever is kept by path over to a file's new one.
+      function followRename(from, to) {
+        noteDeparture(from, to);
+        // Group members are listed by path, so follow the file or it drops out of its group.
+        for (const g of state.groups) {
+          const m = g.memberPaths.indexOf(from);
+          if (m !== -1) g.memberPaths[m] = to;
+          if (g.keyPath === from) g.keyPath = to;
+        }
+        for (const list of [state.selection, ...state.tabs.map((t) => t.sheet.selected)]) {
+          const i = list.indexOf(from);
+          if (i !== -1) list[i] = to;
+        }
+        renameInCompare(from, to);
+        if (state.noteEditPath === from) state.noteEditPath = to;
+        if (state.noteDrafts.has(from)) {
+          state.noteDrafts.set(to, state.noteDrafts.get(from));
+          state.noteDrafts.delete(from);
+        }
+        if (state.rotations[from]) state.rotations[to] = state.rotations[from];
+        delete state.rotations[from];
+        for (const a of state.undoStack) if (a.path === from) a.path = to;
+      }
+      // A file is no longer at p: follows it if the app renamed it, else adds it to `missing`.
+      function followOrDrop(p, missing) {
+        const renamedTo = pendingRenames.get(p);
+        pendingRenames.delete(p);
+        if (renamedTo) followRename(p, renamedTo); else missing.add(p);
+      }
+      // Only the case of a path changed. Carries what points at the old spelling
+      // over to the new one, then restarts the watcher, which goes on reporting
+      // the old names otherwise.
+      function applyRecase(from, to) {
+        pendingRenames.delete(from);
+        followRename(from, to);
+        const f = state.files.get(from);
+        if (f) {
+          state.files.delete(from);
+          Object.assign(f, { path: to, name: basename(to), dir: dirname(to) });
+          state.files.set(to, f);
+        }
+        if (persistedTags[from]) { persistedTags[to] = persistedTags[from]; delete persistedTags[from]; }
+        // The folders above it may be what was renamed.
+        const folder = (p) => (p && from.toLowerCase().startsWith(p.toLowerCase() + '/') ? to.slice(0, p.length) : p);
+        recaseFolders(folder);
+        scheduleResync();
+      }
+      function recaseFolders(rename) {
+        for (const t of state.tabs) {
+          if (!t.rootDir) continue;
+          t.rootDir = rename(t.rootDir);
+          t.folderFilter = rename(t.folderFilter || t.rootDir);
+          t.label = basename(t.folderFilter) || t.folderFilter;
+          if (t.expandedFolders) t.expandedFolders = t.expandedFolders.map((p) => rename(p));
+        }
+        for (const [p, sort] of [...state.folderSorts]) {
+          if (rename(p) === p) continue;
+          state.folderSorts.delete(p);
+          state.folderSorts.set(rename(p), sort);
+        }
+        const expanded = Array.from(state.expandedFolders, rename);
+        state.expandedFolders.clear();
+        for (const p of expanded) state.expandedFolders.add(p);
+        const next = rename(state.folderFilter);
+        if (next !== state.folderFilter) selectFolder(next);
+        saveSession();
+      }
+      // Once per burst: a folder's rename reports every file in it.
+      let resyncTimer = null;
+      function scheduleResync() {
+        clearTimeout(resyncTimer);
+        resyncTimer = setTimeout(resyncWatch, 500);
+      }
+      // Rescans behind the current view: what is listed stays up until 'ready'
+      // drops whatever the scan didn't confirm.
+      async function resyncWatch() {
+        const tab = activeTab.value;
+        if (!tab || !tab.rootDir) return;
+        flushFsEvents();
+        const watching = startWatch(tab.rootDir);
+        seededPaths = new Set(state.files.keys());
+        confirmedPaths = new Set();
+        // Not cleared: tree nodes load their subfolders only when created.
+        for (const dir of [...state.subfoldersCache.keys()]) {
+          window.retriever.listSubfolders(dir).then((list) => state.subfoldersCache.set(dir, list));
+        }
+        await watching;
+        hydrateTags();
+        hydrateGroups();
+      }
+
       // `fresh` collects files that appeared live, as opposed to in a scan;
       // `gone` those that were deleted, `lost` those that may have been renamed.
       function applyFsEvent(evt, counts, fresh, gone, lost) {
@@ -1013,19 +1097,21 @@
               if (already.mtimeMs !== evt.mtimeMs) onFileChanged(evt.filePath); // edited while unwatched
               already.size = evt.size;
               already.mtimeMs = evt.mtimeMs;
-              setFileNote(evt.filePath, evt.noteId, evt.note);
+              already.tags = [...evt.tags];
+              setFileNote(evt.filePath, evt.note);
               return; // just a background re-confirmation of a snapshot-seeded tile
             }
           }
           if (!state.hasIndexedOnce && !state.indexing.active) { state.indexing.active = true; state.indexing.seen = 0; }
           state.indexing.seen += 1;
+          if (evt.tags.length) persistedTags[evt.filePath] = [...evt.tags]; else delete persistedTags[evt.filePath];
           state.files.set(evt.filePath, {
             path: evt.filePath, name: basename(evt.filePath), dir: dirname(evt.filePath),
-            tags: persistedTags[evt.filePath] ? [...persistedTags[evt.filePath]] : [],
+            tags: [...evt.tags],
             addedAt: Date.now(),
             info: null, dims: null, size: evt.size, mtimeMs: evt.mtimeMs,
           });
-          setFileNote(evt.filePath, evt.noteId, evt.note);
+          setFileNote(evt.filePath, evt.note);
           if (!scanning) {
             fresh.push(evt.filePath);
             if (state.gridThumbs.has(evt.filePath)) onFileChanged(evt.filePath); // replaced
@@ -1041,30 +1127,23 @@
         } else if (evt.type === 'groups') {
           reloadGroups();
         } else if (evt.type === 'note') {
-          setFileNote(evt.filePath, evt.noteId, evt.note);
+          setFileNote(evt.filePath, evt.note);
         } else if (evt.type === 'removed' || evt.type === 'lost') {
           // 'lost' is a tracked file: the catalog keeps its row in case it was
           // moved, but either way it's gone from here, so the tile goes too.
           noteDeparture(evt.filePath);
           state.files.delete(evt.filePath);
-          const renamedTo = pendingRenames.get(evt.filePath);
-          if (renamedTo) {
-            pendingRenames.delete(evt.filePath);
-            const i = state.selection.indexOf(evt.filePath);
-            if (i !== -1) state.selection[i] = renamedTo;
-            renameInCompare(evt.filePath, renamedTo);
-          } else {
-            (evt.type === 'lost' ? lost : gone).add(evt.filePath);
-          }
+          followOrDrop(evt.filePath, evt.type === 'lost' ? lost : gone);
           counts[evt.type] += 1;
+        } else if (evt.type === 'recased') {
+          applyRecase(evt.from, evt.to);
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
           const known = prev || state.files.get(evt.filePath); // the new path's 'added' can come first
           if (!known && !scanning && !departed.has(evt.from)) fresh.push(evt.filePath);
           const meta = known || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
-          noteDeparture(evt.from, evt.filePath);
-          if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
+          followRename(evt.from, evt.filePath);
           state.files.delete(evt.from);
           meta.path = evt.filePath;
           meta.name = basename(evt.filePath);
@@ -1074,19 +1153,10 @@
           // A fresh scan has no entry for the old path, and the tag snapshot
           // (persistedTags) was read before the row was re-attached — so take
           // the tags the main process just read from the db.
-          if (evt.tags && evt.tags.length && !(meta.tags && meta.tags.length)) meta.tags = [...evt.tags];
-          if (evt.tags && evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
+          meta.tags = [...evt.tags];
+          if (evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
           state.files.set(evt.filePath, meta);
-          setFileNote(evt.filePath, evt.noteId, evt.note);
-          // Group members are listed by path, so follow the file or it drops out of its group.
-          for (const g of state.groups) {
-            const m = g.memberPaths.indexOf(evt.from);
-            if (m !== -1) g.memberPaths[m] = evt.filePath;
-            if (g.keyPath === evt.from) g.keyPath = evt.filePath;
-          }
-          const i = state.selection.indexOf(evt.from);
-          if (i !== -1) state.selection[i] = evt.filePath;
-          renameInCompare(evt.from, evt.filePath);
+          setFileNote(evt.filePath, evt.note);
           counts.moved += 1;
         } else if (evt.type === 'ready') {
           scanning = false;
@@ -1097,7 +1167,7 @@
             for (const p of seededPaths) {
               if (confirmedPaths.has(p)) continue;
               noteDeparture(p);
-              if (state.files.delete(p)) gone.add(p);
+              if (state.files.delete(p)) followOrDrop(p, gone);
             }
             seededPaths = null;
             confirmedPaths = null;
@@ -1534,8 +1604,9 @@
           if (action === 'set' && paths.length > 50) toast(`Tagging ${paths.length} files…`, 'notice');
           const files = new Map(paths.map((p) => [p, state.files.get(p)]));
           const { done, failed } = await window.retriever.tagFiles(paths, action, name);
+          flushFsEvents(); // events sent before this reply must not undo it
           for (const { filePath: p, tags } of done) {
-            const f = files.get(p);
+            const f = state.files.get(p) || files.get(p);
             state.undoStack.push({ type: 'tags', path: p, prevTags: [...f.tags] });
             f.tags = tags;
             if (tags.length) persistedTags[p] = [...tags]; else delete persistedTags[p];
@@ -1894,6 +1965,7 @@
       // expected new path so the `removed` handler can carry the selection over.
       async function renameTracked(p, newName) {
         const newPath = dirname(p) + '/' + newName;
+        if (newPath === p) return p;
         pendingRenames.set(p, newPath);
         try {
           return await window.retriever.renameFile(p, newName);
@@ -2049,7 +2121,12 @@
         const trimmed = (newName || '').trim();
         if (!p || !trimmed || trimmed === basename(p)) return;
         try {
-          await window.retriever.renameFile(p, trimmed);
+          const renamed = await window.retriever.renameFile(p, trimmed);
+          // A folder without photos reports nothing when only its case changes.
+          if (renamed.toLowerCase() === p.toLowerCase()) {
+            recaseFolders((dir) => (dir === p || dir.startsWith(p + '/') ? renamed + dir.slice(p.length) : dir));
+            scheduleResync();
+          }
           toast(`Renamed to "${trimmed}"`);
         } catch (e) { toast(e.message, 'error'); }
       }
@@ -2663,11 +2740,12 @@
         const action = state.undoStack.pop();
         if (!action) { toast('Nothing to undo.', 'notice'); return; }
         if (action.type === 'tags') {
-          const f = state.files.get(action.path);
-          if (f) {
+          if (state.files.has(action.path)) {
             // Copied out of the reactive state: IPC can't clone a proxy.
             const tags = await window.retriever.restoreTags(action.path, [...action.prevTags]);
-            f.tags = tags;
+            flushFsEvents();
+            const f = state.files.get(action.path);
+            if (f) f.tags = tags;
             if (tags.length) persistedTags[action.path] = [...tags];
             else delete persistedTags[action.path];
           }
@@ -3296,7 +3374,7 @@
               <div><div class="meta-label">group</div><div class="meta-value accent">{{ activeGroupId ? (groupById.get(activeGroupId).name + ' (' + groupById.get(activeGroupId).memberPaths.length + ')') : '—' }}</div></div>
             </div>
             <note-field v-if="showNoteField(activePath)" :key="activePath"
-                          :path="activePath" :text="noteOf(activePath)" :note-id="activeFile && activeFile.noteId" :autofocus="state.noteEditPath === activePath"
+                          :path="activePath" :text="noteOf(activePath)" :autofocus="state.noteEditPath === activePath"
                           :unsaved="state.noteDrafts.get(activePath)" :save="saveNote" :close="closeNote"></note-field>
           </div>
           <div class="info-actions">
@@ -3407,7 +3485,7 @@
             <div><div class="meta-label">orientation</div><div class="meta-value">{{ state.rotations[activeFile.path] ? ('rotated ' + state.rotations[activeFile.path] + '° cw') : 'as shot' }}</div></div>
           </div>
           <note-field v-if="showNoteField(activePath)" :key="activePath"
-                          :path="activePath" :text="noteOf(activePath)" :note-id="activeFile && activeFile.noteId" :autofocus="state.noteEditPath === activePath"
+                          :path="activePath" :text="noteOf(activePath)" :autofocus="state.noteEditPath === activePath"
                           :unsaved="state.noteDrafts.get(activePath)" :save="saveNote" :close="closeNote"></note-field>
           </div>
         </div>

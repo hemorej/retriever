@@ -9,7 +9,6 @@ const fs = require('fs');
 const os = require('os');
 const { execFile } = require('child_process');
 const db = require('./db');
-const notes = require('./notes');
 const { createWatcher, ensureTracked } = require('./watcher');
 const { stripBuffer } = require('./metadata');
 const { rotateFiles } = require('./rotate');
@@ -141,17 +140,6 @@ function saveLastDestination(destDir) {
     fs.writeFileSync(lastDestPath, destDir);
   } catch (err) {
     console.error('[last-destination] save failed', err);
-  }
-}
-
-// Tells the renderer which of `candidates` share a newly created note.
-async function reportNoteCopies(noteId, candidates) {
-  for (const filePath of candidates) {
-    try {
-      const { size, mtimeMs } = await statAsync(filePath);
-      const found = await notes.resolveNote(database, filePath, size, mtimeMs);
-      if (found && found.noteId === noteId) sendFsEvent({ type: 'note', filePath, ...found });
-    } catch { /* vanished or unreadable: the watcher will catch up */ }
   }
 }
 
@@ -375,19 +363,17 @@ app.whenReady().then(() => {
 
   ipcMain.handle('get-all-groups', () => db.getAllGroups(database));
 
-  // Bulk note lookup, like get-all-tags: { path: { noteId, note } }.
-  ipcMain.handle('get-all-notes', () => notes.getAllNotes(database));
+  // Bulk note lookup, like get-all-tags: { path: note }.
+  ipcMain.handle('get-all-notes', () => db.getAllNotes(database));
 
-  // Saves (or, with a blank body, deletes) an image's note; see notes.setNote
-  // for `knownId` and the result. `candidates` are other files of the same size:
-  // existing copies among them follow as 'note' events, since telling them apart
-  // can mean reading every one.
-  ipcMain.handle('set-note', async (_event, { filePath, body, knownId, candidates }) => {
-    const result = await queueNoteSave(() => notes.setNote(database, filePath, body, knownId));
-    sendFsEvent({ type: 'note', filePath, noteId: result.noteId, note: result.note });
-    if (result.created) reportNoteCopies(result.noteId, candidates);
-    return result;
-  });
+  // Saves (or, with a blank body, deletes) a file's own note.
+  ipcMain.handle('set-note', (_event, { filePath, body }) => queueNoteSave(async () => {
+    const note = body.trim();
+    const row = note ? await ensureTracked(database, filePath) : db.getByPath(database, filePath);
+    if (row) db.setNote(database, row.id, note);
+    sendFsEvent({ type: 'note', filePath, note });
+    return note;
+  }));
 
   // Preload runs sandboxed and can't require('os')/require('path') itself,
   // so the renderer asks main for these instead of reading them locally.
@@ -427,36 +413,51 @@ app.whenReady().then(() => {
       n += 1;
       candidate = path.join(dir, `${base}-${n}${ext}`);
     }
-    notes.forgetPath(database, candidate); // a deleted file's leftover record
     await fs.promises.copyFile(filePath, candidate);
-    await copyTags(filePath, candidate);
+    await copyRecord(filePath, candidate);
     return candidate;
   });
 
-  // Notes follow a copy by content; tags need handing over.
-  async function copyTags(from, to) {
-    const tags = db.copyTags(database, from, to, await statAsync(to));
-    sendFsEvent({ type: 'tags', filePath: to, tags });
+  // Tells the renderer what a file the app just put at filePath carries.
+  function sendRecord(filePath) {
+    const row = db.getByPath(database, filePath);
+    sendFsEvent({ type: 'tags', filePath, tags: row ? db.getTagsForFile(database, row.id) : [] });
+    sendFsEvent({ type: 'note', filePath, note: (row && row.note) || '' });
   }
 
-  // Tags follow a move to another folder; groups stay behind.
-  function moveToFolder(from, to) {
-    const tags = db.moveToFolder(database, from, to);
-    sendFsEvent({ type: 'tags', filePath: from, tags: [] });
-    sendFsEvent({ type: 'tags', filePath: to, tags });
+  // A copy starts with its own copy of the original's tags and note.
+  async function copyRecord(from, to) {
+    db.copyFile(database, from, to, await statAsync(to));
+    sendRecord(to);
+  }
+
+  // Forgets rows of files the app deleted.
+  function purge(rows) {
+    db.purge(database, rows);
     sendFsEvent({ type: 'groups' });
   }
 
-  // Plain on-disk rename. The watcher's own unlink/add pair (matched by
-  // content hash) is what keeps a tracked file's tags/group attached — this
-  // handler just performs the fs operation the user asked for.
+  // Whether newPath only "exists" because the disk ignores case: it is the very
+  // file being renamed.
+  function isCaseRename(filePath, newPath) {
+    if (filePath.toLowerCase() !== newPath.toLowerCase()) return false;
+    const [a, b] = [fs.lstatSync(filePath), fs.lstatSync(newPath)];
+    if (a.ino !== b.ino || a.dev !== b.dev) return false;
+    // Listed under the new name too: a hard link, on a disk that heeds case.
+    return !fs.readdirSync(path.dirname(newPath)).includes(path.basename(newPath));
+  }
+
+  // Renames a file or folder on disk and takes its records along.
   ipcMain.handle('rename-file', async (_event, { filePath, newName }) => {
     const newPath = path.join(path.dirname(filePath), newName);
-    if (fs.existsSync(newPath)) {
+    if (fs.existsSync(newPath) && !isCaseRename(filePath, newPath)) {
       throw new Error(`${newName} already exists in this folder`);
     }
+    const rows = db.getRowsAt(database, filePath);
     await fs.promises.rename(filePath, newPath);
-    notes.movePath(database, filePath, newPath);
+    db.relocate(database, rows, filePath, newPath);
+    for (const row of rows) sendRecord(newPath + row.path.slice(filePath.length));
+    sendFsEvent({ type: 'groups' });
     return newPath;
   });
 
@@ -464,8 +465,9 @@ app.whenReady().then(() => {
   // file) deleted from the tree view is recoverable the same way Finder's
   // delete is.
   ipcMain.handle('trash-path', async (_event, targetPath) => {
+    const rows = db.getRowsAt(database, targetPath);
     await shell.trashItem(targetPath);
-    notes.forgetPath(database, targetPath);
+    purge(rows);
   });
 
   ipcMain.handle('choose-destination-folder', async () => {
@@ -494,6 +496,7 @@ app.whenReady().then(() => {
   // One file failing doesn't abort the rest — failures are reported back.
   async function transferFiles(mode, filePaths, destDir, resolutions = {}) {
     const result = { done: [], sources: [], replaced: 0, renamed: 0, skipped: 0, failed: [] };
+    const departures = new Map(); // moved row id -> the path it left
     for (const filePath of filePaths) {
       const sameDir = path.dirname(filePath) === destDir;
       if (sameDir && mode === 'move') continue; // already there
@@ -504,15 +507,16 @@ app.whenReady().then(() => {
         // Never trash a directory that merely shares the file's name.
         const replacing = action === 'replace' && fs.existsSync(target) && fs.statSync(target).isFile();
         if (replacing) {
+          const replaced = db.getRowsAt(database, target);
           await shell.trashItem(target);
-          notes.forgetPath(database, target);
+          purge(replaced);
         }
         const dest = replacing ? target : uniqueDestPath(destDir, filePath);
         if (mode === 'copy') {
-          notes.forgetPath(database, dest); // a deleted file's leftover record
           await fs.promises.copyFile(filePath, dest);
-          await copyTags(filePath, dest);
+          await copyRecord(filePath, dest);
         } else {
+          const rows = db.getRowsAt(database, filePath);
           try {
             await fs.promises.rename(filePath, dest);
           } catch (err) {
@@ -520,8 +524,10 @@ app.whenReady().then(() => {
             await fs.promises.copyFile(filePath, dest);
             await fs.promises.unlink(filePath);
           }
-          notes.movePath(database, filePath, dest);
-          moveToFolder(filePath, dest);
+          db.relocate(database, rows, filePath, dest);
+          for (const row of rows) departures.set(row.id, filePath);
+          sendFsEvent({ type: 'tags', filePath, tags: [] });
+          sendRecord(dest);
         }
         result.done.push(dest);
         result.sources.push(filePath);
@@ -531,13 +537,15 @@ app.whenReady().then(() => {
         result.failed.push({ filePath, error: err.message });
       }
     }
+    // Settled together, so that a group moved whole stays grouped.
+    if (departures.size) {
+      db.settleGroups(database, departures);
+      sendFsEvent({ type: 'groups' });
+    }
     if (result.done.length) saveLastDestination(destDir);
     return result;
   }
 
-  // Moves that land back in the currently watched root are picked up by the
-  // watcher as an unlink/add pair and re-identified by content hash (see
-  // watcher.js) — this handler just performs the fs operation.
   ipcMain.handle('move-files', (_event, { filePaths, destDir, resolutions }) => transferFiles('move', filePaths, destDir, resolutions));
   ipcMain.handle('copy-files', (_event, { filePaths, destDir, resolutions }) => transferFiles('copy', filePaths, destDir, resolutions));
 
@@ -559,7 +567,10 @@ app.whenReady().then(() => {
         const originalsDir = path.join(path.dirname(filePath), '_originals');
         await fs.promises.mkdir(originalsDir, { recursive: true });
         const backupPath = path.join(originalsDir, path.basename(filePath));
-        if (!fs.existsSync(backupPath)) await fs.promises.copyFile(filePath, backupPath);
+        if (!fs.existsSync(backupPath)) {
+          await fs.promises.copyFile(filePath, backupPath);
+          await copyRecord(filePath, backupPath);
+        }
       }
       await fs.promises.writeFile(filePath, stripped);
       await rehash(filePath);
@@ -569,8 +580,7 @@ app.whenReady().then(() => {
   });
 
   // Identity is the content hash, so after the app rewrites a file its tracked
-  // row and its note must follow the new bytes, or tags, groups and notes come
-  // loose. Resolves with the file's new mtime.
+  // row must follow the new bytes, or tags, groups and notes come loose. Resolves with the file's new mtime.
   async function rehash(filePath) {
     let mtimeMs;
     try {
@@ -578,7 +588,6 @@ app.whenReady().then(() => {
       ({ size, mtimeMs } = await statAsync(filePath));
       const row = db.getByPath(database, filePath);
       if (row) db.updateContent(database, row.id, await hashFile(filePath), size, mtimeMs);
-      await notes.resolveNote(database, filePath, size, mtimeMs);
     } catch (err) {
       console.error('[rehash] failed for', filePath, err);
     }

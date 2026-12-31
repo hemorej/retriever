@@ -2,8 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
 
-// The DB only ever holds rows for files the user has actually tagged or
-// grouped. Untagged files are never inserted, so this stays small no matter
+// The DB only ever holds rows for files the user has tagged, grouped or noted,
+// and copies of them. Other files are never inserted, so this stays small no matter
 // how large the on-disk library is.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS files (
@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS files (
   size       INTEGER NOT NULL,
   mtime_ms   INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  lost_at    INTEGER               -- set when path goes NULL, cleared when re-matched
+  lost_at    INTEGER,              -- set when path goes NULL, cleared when re-matched
+  lost_path  TEXT,                 -- where it was; tells identical lost files apart
+  note       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -39,41 +41,22 @@ CREATE TABLE IF NOT EXISTS group_members (
   PRIMARY KEY (group_id, file_id)
 );
 
--- Image notes (see notes.js). AUTOINCREMENT: the renderer caches by id.
-CREATE TABLE IF NOT EXISTS notes (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  body       TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS note_hashes (
-  hash    TEXT PRIMARY KEY,
-  note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-  size    INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS note_paths (
-  path     TEXT PRIMARY KEY,
-  note_id  INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-  size     INTEGER NOT NULL,
-  mtime_ms INTEGER NOT NULL
-);
-
--- Hashes of files that merely share a noted image's size, so that each scan
--- doesn't have to read them again.
-CREATE TABLE IF NOT EXISTS note_checks (
+-- Hashes of untracked files that merely share a tracked file's size, so that
+-- each scan doesn't have to read them again. ctime changes on every write or
+-- rename, so a stale entry never matches.
+CREATE TABLE IF NOT EXISTS hash_checks (
   path     TEXT PRIMARY KEY,
   hash     TEXT NOT NULL,
   size     INTEGER NOT NULL,
-  mtime_ms INTEGER NOT NULL
+  ctime_ms INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_note_hashes_size ON note_hashes(size);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
--- (path, size) lets getLostBySize skip lost rows of other sizes. The planner
+-- (path, size) serves lookups by path, alone or with size. The planner
 -- prefers any index on path alone, so the one it replaces has to go.
 DROP INDEX IF EXISTS idx_files_path;
 CREATE INDEX IF NOT EXISTS idx_files_path_size ON files(path, size);
+CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
 `;
 
 // Catalogs from before copies had rows of their own declare hash UNIQUE, which
@@ -88,6 +71,52 @@ function allowSharedHashes(db) {
   })();
 }
 
+// Catalogs from before every file had its own note keyed notes by content.
+// Each known location gets the note on its own row. The old catalog is saved
+// next to the new one first.
+function migrateNotes(db, dbPath) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_paths'").get()) return;
+  const backup = `${dbPath}.before-per-file-notes`;
+  if (!fs.existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup);
+  db.transaction(() => {
+    // Tracked copies that shared a note through their content.
+    db.exec(`UPDATE files SET note = (SELECT body FROM notes JOIN note_hashes ON note_hashes.note_id = notes.id
+                                      WHERE note_hashes.hash = files.hash)`);
+    const hashOf = db.prepare('SELECT hash, size FROM note_hashes WHERE note_id = ? ORDER BY size = ? DESC, rowid DESC');
+    // mtime 0 makes the next scan hash the file again, as the old catalog
+    // doesn't say which of a note's hashes is at this path.
+    const insert = db.prepare(
+      `INSERT INTO files (hash, path, size, mtime_ms, created_at, lost_at, note)
+       VALUES (?, ?, ?, 0, ?, ?, ?)`
+    );
+    const located = db.prepare(
+      'SELECT note_paths.*, notes.body FROM note_paths JOIN notes ON notes.id = note_paths.note_id'
+    ).all();
+    for (const { path: filePath, note_id: noteId, size, body } of located) {
+      const row = getByPath(db, filePath);
+      const known = hashOf.get(noteId, size);
+      if (row) db.prepare('UPDATE files SET note = ? WHERE id = ?').run(body, row.id);
+      else if (known) insert.run(known.hash, filePath, size, Date.now(), null, body);
+    }
+    // A note with no location left waits, as a lost row, for its image.
+    const orphans = db.prepare('SELECT id, body FROM notes WHERE id NOT IN (SELECT note_id FROM note_paths)').all();
+    for (const { id, body } of orphans) {
+      const known = hashOf.get(id, 0);
+      if (known && !db.prepare('SELECT 1 FROM files WHERE hash = ?').get(known.hash)) {
+        insert.run(known.hash, null, known.size, Date.now(), 0, body);
+      }
+    }
+    db.exec('DROP TABLE note_checks; DROP TABLE note_paths; DROP TABLE note_hashes; DROP TABLE notes');
+  })();
+}
+
+function addColumns(db) {
+  const columns = db.prepare('PRAGMA table_info(files)').all().map((c) => c.name);
+  for (const name of ['lost_path', 'note']) {
+    if (!columns.includes(name)) db.exec(`ALTER TABLE files ADD COLUMN ${name} TEXT`);
+  }
+}
+
 // Opens (creating if needed) retriever.sqlite3 in userDataDir with WAL and
 // foreign keys on, and applies SCHEMA. Returns the better-sqlite3 handle that
 // every query below takes as its first argument.
@@ -98,6 +127,8 @@ function openDb(userDataDir) {
   allowSharedHashes(db);
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  addColumns(db);
+  migrateNotes(db, dbPath);
   return db;
 }
 
@@ -117,16 +148,34 @@ function getAllByHash(db, hash) {
   return db.prepare('SELECT * FROM files WHERE hash = ? ORDER BY path IS NOT NULL, id').all(hash);
 }
 
-// Same as getLost() filtered to one size, in SQL — called once per file the
-// watcher sees, so it can't afford to load and filter every lost row in JS.
-const lostBySizeStmts = new WeakMap();
-function getLostBySize(db, size) {
-  let stmt = lostBySizeStmts.get(db);
+// Whether a tracked file of this size is lost, or was tracked before `ctimeMs`.
+// Called once per file the watcher sees.
+const sizeStmts = new WeakMap();
+function hasCandidate(db, size, ctimeMs) {
+  let stmt = sizeStmts.get(db);
   if (!stmt) {
-    stmt = db.prepare('SELECT * FROM files WHERE path IS NULL AND size = ?');
-    lostBySizeStmts.set(db, stmt);
+    stmt = db.prepare('SELECT 1 FROM files WHERE size = ? AND (path IS NULL OR created_at < ?) LIMIT 1');
+    sizeStmts.set(db, stmt);
   }
-  return stmt.all(size);
+  return !!stmt.get(size, ctimeMs);
+}
+
+// Paths of the present tracked files of this size.
+function getPathsOfSize(db, size) {
+  return db.prepare('SELECT path FROM files WHERE size = ? AND path IS NOT NULL').pluck().all(size);
+}
+
+function getCheckedHash(db, filePath, size, ctimeMs) {
+  const seen = db.prepare('SELECT hash FROM hash_checks WHERE path = ? AND size = ? AND ctime_ms = ?').get(filePath, size, ctimeMs);
+  return seen ? seen.hash : null;
+}
+
+function setCheckedHash(db, filePath, hash, size, ctimeMs) {
+  db.prepare('INSERT OR REPLACE INTO hash_checks (path, hash, size, ctime_ms) VALUES (?, ?, ?, ?)').run(filePath, hash, size, ctimeMs);
+}
+
+function forgetCheckedHash(db, filePath) {
+  db.prepare('DELETE FROM hash_checks WHERE path = ?').run(filePath);
 }
 
 // Present tracked rows whose path starts with prefix (a root dir + '/').
@@ -135,6 +184,11 @@ function getTrackedUnder(db, prefix) {
   return db
     .prepare("SELECT id, path FROM files WHERE path IS NOT NULL AND substr(path, 1, length(@prefix)) = @prefix")
     .all({ prefix });
+}
+
+// The row lost from exactly this path since `since`, if any.
+function getLostAt(db, filePath, since) {
+  return db.prepare('SELECT * FROM files WHERE path IS NULL AND lost_path = ? AND lost_at > ? ORDER BY lost_at DESC').get(filePath, since);
 }
 
 // Every tracked file whose path is currently NULL (missing from disk).
@@ -156,9 +210,10 @@ function insertFile(db, { hash, filePath, size, mtimeMs }) {
 }
 
 // Marks the row at filePath as lost: path -> NULL, lost_at -> now. The row
-// (and its tags/group membership) is kept so a later move can re-attach it.
+// (and its tags, note and group membership) is kept so a later move can
+// re-attach it.
 function markLost(db, filePath) {
-  db.prepare('UPDATE files SET path = NULL, lost_at = ? WHERE path = ?').run(
+  db.prepare('UPDATE files SET lost_path = path, path = NULL, lost_at = ? WHERE path = ?').run(
     Date.now(),
     filePath
   );
@@ -167,36 +222,66 @@ function markLost(db, filePath) {
 // Points the row at newPath and clears its lost state.
 function reattachPath(db, id, newPath, mtimeMs) {
   db.prepare(
-    'UPDATE files SET path = ?, mtime_ms = ?, lost_at = NULL WHERE id = ?'
+    'UPDATE files SET path = ?, mtime_ms = ?, lost_at = NULL, lost_path = NULL WHERE id = ?'
   ).run(newPath, mtimeMs, id);
 }
 
-// Gives the copy at `to` the tags of the file at `from`, in a row of its own so
-// that it joins no group. Returns the tags, none if the original has none.
-function copyTags(db, from, to, { size, mtimeMs }) {
-  const source = getByPath(db, from);
-  const tags = source ? getTagsForFile(db, source.id) : [];
-  db.transaction(() => {
-    markLost(db, to); // a replaced or deleted file's leftover row
-    if (!tags.length) return;
+// Gives the copy at `to` the tags and note of the file at `from`, in a row of
+// its own so that editing one leaves the other alone, and so that it joins no
+// group. The row is made even if both are empty, so that the copy isn't taken
+// for a new one later. Returns it, or null if the original is untracked.
+function copyFile(db, from, to, { size, mtimeMs }) {
+  return db.transaction(() => {
+    // Whatever was recorded at `to` is about a file that is no longer there.
+    db.prepare('DELETE FROM files WHERE path = ?').run(to);
+    const source = getByPath(db, from);
+    if (!source) return null;
+    const tags = getTagsForFile(db, source.id);
     const row = insertFile(db, { hash: source.hash, filePath: to, size, mtimeMs });
     for (const name of tags) addTag(db, row.id, name);
+    setNote(db, row.id, source.note);
+    return getById(db, row.id);
   })();
-  return tags;
 }
 
-// Follows a file moved to another folder: its row (and tags) goes along, but
-// it leaves its group. Returns the tags.
-function moveToFolder(db, from, to) {
-  return db.transaction(() => {
-    markLost(db, to); // a replaced or deleted file's leftover row
-    const row = getByPath(db, from);
-    if (!row) return [];
-    db.prepare('UPDATE files SET path = ? WHERE id = ?').run(to, row.id);
-    db.prepare('DELETE FROM group_members WHERE file_id = ?').run(row.id);
-    db.prepare('DELETE FROM groups WHERE id NOT IN (SELECT group_id FROM group_members)').run();
-    return getTagsForFile(db, row.id);
+// The rows of a file, or of everything inside a folder, as [{ id, path }].
+// Read before the app changes the disk, so the watcher can't get there first.
+function getRowsAt(db, target) {
+  const exact = getByPath(db, target);
+  return [...(exact ? [{ id: exact.id, path: target }] : []), ...getTrackedUnder(db, target + '/')];
+}
+
+// Follows the app renaming or moving `from` to `to`.
+function relocate(db, rows, from, to) {
+  db.transaction(() => {
+    // Whatever else was recorded at `to` is about files no longer there.
+    const moving = new Set(rows.map((row) => row.id));
+    for (const { id } of getRowsAt(db, to)) if (!moving.has(id)) deleteFile(db, id);
+    for (const { id, path: oldPath } of rows) {
+      const newPath = to + oldPath.slice(from.length);
+      db.prepare('UPDATE files SET path = ?, lost_at = NULL, lost_path = NULL WHERE id = ?').run(newPath, id);
+    }
   })();
+}
+
+// Forgets files the app itself deleted, leaving nothing for a later file to
+// pick up.
+function purge(db, rows) {
+  db.transaction(() => {
+    for (const { id } of rows) deleteFile(db, id);
+    db.prepare('DELETE FROM groups WHERE id NOT IN (SELECT group_id FROM group_members)').run();
+  })();
+}
+
+// Stores a file's note; an empty one removes it.
+function setNote(db, fileId, note) {
+  db.prepare('UPDATE files SET note = ? WHERE id = ?').run(note || null, fileId);
+}
+
+// Every currently-present noted file, as { path: note }.
+function getAllNotes(db) {
+  const rows = db.prepare('SELECT path, note FROM files WHERE path IS NOT NULL AND note IS NOT NULL').all();
+  return Object.fromEntries(rows.map((r) => [r.path, r.note]));
 }
 
 // Records new content for a tracked file after it was rewritten in place
@@ -318,9 +403,10 @@ function removeGroupMembers(db, groupId, fileIds) {
 
 // Takes files that left their folder out of their groups, then discards any of
 // those groups with fewer than two files on hand. `departures` maps file id ->
-// the path it left; a file that is back in that folder (renamed) stays. So does
-// a group whose members are all missing, or whose folder was itself renamed.
-// Only group rows are deleted. Returns whether anything changed.
+// the path it left; a file that is back in that folder (renamed) stays. A group
+// whose members all left for the same place (moved together, their folder
+// renamed or moved, or all deleted) stays whole. Only group rows are deleted.
+// Returns whether anything changed.
 function settleGroups(db, departures) {
   const membersOf = db.prepare(
     `SELECT files.id AS id, files.path AS path FROM group_members
@@ -331,23 +417,19 @@ function settleGroups(db, departures) {
     for (const { id } of db.prepare('SELECT id FROM groups').all()) {
       const departed = [];
       const destinations = new Set();
-      const origins = new Set();
       let stayed = 0;
       for (const m of membersOf.all(id)) {
         const from = departures.get(m.id);
         const to = m.path && path.dirname(m.path);
         // Ignoring case, so that a case-only folder rename isn't a departure.
         if (from && (!to || to.toLowerCase() !== path.dirname(from).toLowerCase())) {
-          origins.add(path.dirname(from));
           departed.push(m.id);
           destinations.add(to);
         } else if (m.path) {
           stayed += 1;
         }
       }
-      if (!departed.length) continue;
-      const [to] = destinations;
-      if (!stayed && destinations.size === 1 && (!to || ![...origins].some((dir) => fs.existsSync(dir)))) continue;
+      if (!departed.length || (!stayed && destinations.size === 1)) continue;
       removeGroupMembers(db, id, departed);
       if (membersOf.all(id).filter((m) => m.path).length < 2) deleteGroup(db, id);
       changed = true;
@@ -396,10 +478,19 @@ module.exports = {
   getByPath,
   getById,
   getAllByHash,
-  copyTags,
-  moveToFolder,
+  copyFile,
+  getRowsAt,
+  relocate,
+  purge,
+  setNote,
+  getAllNotes,
+  hasCandidate,
+  getPathsOfSize,
+  getCheckedHash,
+  setCheckedHash,
+  forgetCheckedHash,
   getLost,
-  getLostBySize,
+  getLostAt,
   getTrackedUnder,
   insertFile,
   markLost,

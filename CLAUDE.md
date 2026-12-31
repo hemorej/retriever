@@ -53,15 +53,10 @@ isn't pure JS has to go through `src/preload/index.js` → IPC → main.
 - **`src/main/watcher.js`** — chokidar wrapped with the identity model
   (see below) and normalized into `{type, ...}` events forwarded to the
   renderer as a single `fs-event` IPC channel. Event types: `added`, `changed`,
-  `removed`, `lost`, `moved`, `note`, `ready`, `error`.
+  `removed`, `recased`, `lost`, `moved`, `tags`, `note`, `groups`, `ready`, `error`.
 - **`src/main/db.js`** — better-sqlite3, schema inline in the file. Tables:
-  `files` (hash-keyed), `tags`, `file_tags`, `groups`, `group_members`.
-- **`src/main/notes.js`** — per-image notes, keyed by content so copies share
-  them. Deliberately separate from `files`: a note keeps several hashes
-  (`note_hashes`) and remembers where noted content was seen (`note_paths`), so
-  an edit saved over the same path keeps its note. Untagged files that share a
-  noted image's size are hashed in the background and the misses remembered in
-  `note_checks`; the note then arrives as a separate `note` event.
+  `files` (path, content hash, note), `tags`, `file_tags`, `groups`, `group_members`,
+  `hash_checks` (cached hashes of untracked files).
 - **`src/main/hash.js`** — xxhash64 over full file contents; used only for
   identity, not security.
 - **`src/main/dimensions.js`** — image size from the file header; **`limit.js`** —
@@ -99,19 +94,19 @@ Keep the JS fallbacks behaving like the Rust code. Commit `Cargo.lock`;
 
 ### The identity model (read this before touching watcher.js or db.js)
 
-Files are identified by content hash, not path, so a moved/renamed file
-keeps its tags and group membership. The critical asymmetry: **untagged
-files are never hashed or written to the db** — only files the user
-tags or groups get a row (`ensureTracked` in watcher.js is the only place
-that happens). This keeps the catalog small regardless of library size and
-means most `add`/`unlink` events are just reported to the UI as plain
-filesystem entries with no db lookup at all. When a *tracked* file
-disappears, its row is kept with `path = NULL` ("lost") rather than
-deleted (unless its `/Volumes` drive is merely unmounted); a new file whose size matches a lost row gets hash-compared, and
-a match re-points the row (`moved`) instead of creating a new one. Identical
-copies have a row each. Tags and notes follow a copy or move; groups are
-confined to their folder, so a copy joins none and a moved file leaves its
-group (`copyTags`/`moveToFolder` in db.js, `settleGroups` for outside moves).
+**`REVIEW.md` holds the rules for tags, notes and groups under rename, move,
+copy, edit and delete. Keep them true.**
+
+Files are identified by content hash as well as path, so a moved or renamed
+file keeps its tags, note and group. A file gets a row only once the user
+tags, groups or notes it (`ensureTracked` in watcher.js), or when it is a copy
+of a file that has one; every row is one file. An untracked file is hashed only
+if a row has its size, and the result is cached in `hash_checks`. An edit in
+place updates the row's hash. When a tracked file disappears outside the app,
+its row is kept with `path = NULL` ("lost") for the move that may follow
+(unless its `/Volumes` drive is merely unmounted); files the app itself deletes
+are purged. The app's own renames and moves update rows directly
+(`relocate` in db.js), and `settleGroups` decides who stays grouped.
 
 ### Renderer performance guardrails — don't remove these without reason
 
