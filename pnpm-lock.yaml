@@ -9,7 +9,7 @@ overrides:
   node-gyp: ^13.2.0
   minimatch@9: ^11.0.1
   minimatch@10: ^11.0.1
-  plist: ^5.0.1
+  plist: ^6.0.4
   tar@7: ^8.1.6
 
 importers:
@@ -658,8 +658,8 @@ packages:
     resolution: {integrity: sha512-V+23sDMr12Wnz7iTcDeJr3O6AIxlnvT/bmaAAAP/Xda35C90p9599p0F1eHR/N1KILWSoWVAiOMFjBBXaXSMxg==}
     engines: {node: '>=10.19.0'}
 
-  https-proxy-agent@7.0.6:
-    resolution: {integrity: sha512-vK9P5/iUfdl95AI+JVyUuIcVtd4ofvtrOr3HNtM2yxC9bnMbEdp3x01OhQNnjb8IJYi38VlTE3mBXwcfvywuSw==}
+  https-proxy-agent@7.0.7:
+    resolution: {integrity: sha512-4dSsCwudKOIIbrSiIobseg/r+lweE7/fM6i7pfyi3XfWfESIDDy2J2hPD8WkrYpQdMSUVXoneLItp6yU0+9pLQ==}
     engines: {node: '>= 14'}
 
   inflight@1.0.6:
@@ -875,8 +875,8 @@ packages:
     resolution: {integrity: sha512-V9kOzaItwDgqlryhXysQsAXUEKi5O7kqWUaP3dXI7MLvkPqWWMb4wVb1QAtmEDCKI+XIAINsZoNKMFF7sZb1eg==}
     engines: {node: '>=16.0.0'}
 
-  plist@5.2.2:
-    resolution: {integrity: sha512-RbXXDtOw7DlOUi2yDP0b9TBF67AV1LHDp6uR6hCLxJ08WI4TKCt7PqcFNKtOWNG9t3la1CEZ6cn0GMcnYXFBaA==}
+  plist@6.0.4:
+    resolution: {integrity: sha512-sosQbeLrTl0n2okHmUGDIhaiUSDtjcEBwOUtLLhxlUhstEOTKPDpP+nWaQSgAmkXwpRc9jjq6Bn1DZhZopolDg==}
     engines: {node: '>=18'}
 
   png-js@3.0.0:
@@ -1265,7 +1265,7 @@ snapshots:
       fs-extra: 10.1.0
       isbinaryfile: 4.0.10
       minimist: 1.2.8
-      plist: 5.2.2
+      plist: 6.0.4
     transitivePeerDependencies:
       - supports-color
 
@@ -1288,7 +1288,7 @@ snapshots:
       dir-compare: 4.2.0
       fs-extra: 11.4.1
       minimatch: 11.0.25
-      plist: 5.2.2
+      plist: 6.0.4
     transitivePeerDependencies:
       - supports-color
 
@@ -1500,7 +1500,7 @@ snapshots:
       lazy-val: 1.0.5
       minimatch: 11.0.25
       pkijs: 3.4.3
-      plist: 5.2.2
+      plist: 6.0.4
       proper-lockfile: 4.1.2
       resedit: 1.7.2
       semver: 7.7.4
@@ -1576,7 +1576,7 @@ snapshots:
       debug: 4.4.3
       fs-extra: 10.1.0
       http-proxy-agent: 7.0.2
-      https-proxy-agent: 7.0.6
+      https-proxy-agent: 7.0.7
       js-yaml: 4.3.3
       sanitize-filename: 1.6.5
       source-map-support: 0.5.21
@@ -1939,7 +1939,7 @@ snapshots:
       es6-error: 4.1.1
       matcher: 3.0.0
       roarr: 2.15.4
-      semver: 7.7.4
+      semver: 7.8.6
       serialize-error: 7.0.1
     optional: true
 
@@ -2004,7 +2004,7 @@ snapshots:
       quick-lru: 5.1.1
       resolve-alpn: 1.2.1
 
-  https-proxy-agent@7.0.6:
+  https-proxy-agent@7.0.7:
     dependencies:
       agent-base: 7.1.4
       debug: 4.4.3
@@ -2199,7 +2199,7 @@ snapshots:
       pvutils: 1.2.0
       tslib: 2.9.1
 
-  plist@5.2.2:
+  plist@6.0.4:
     dependencies:
       '@xmldom/xmldom': 0.9.12
       xmlbuilder: 15.1.1
