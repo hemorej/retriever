@@ -1021,11 +1021,24 @@
         scheduleResync();
       }
       function recaseFolders(rename) {
+        for (const t of state.tabs) {
+          if (!t.rootDir) continue;
+          t.rootDir = rename(t.rootDir);
+          t.folderFilter = rename(t.folderFilter || t.rootDir);
+          t.label = basename(t.folderFilter) || t.folderFilter;
+          if (t.expandedFolders) t.expandedFolders = t.expandedFolders.map((p) => rename(p));
+        }
+        for (const [p, sort] of [...state.folderSorts]) {
+          if (rename(p) === p) continue;
+          state.folderSorts.delete(p);
+          state.folderSorts.set(rename(p), sort);
+        }
         const expanded = Array.from(state.expandedFolders, rename);
         state.expandedFolders.clear();
         for (const p of expanded) state.expandedFolders.add(p);
         const next = rename(state.folderFilter);
         if (next !== state.folderFilter) selectFolder(next);
+        saveSession();
       }
       // Once per burst: a folder's rename reports every file in it.
       let resyncTimer = null;
@@ -1042,8 +1055,10 @@
         const watching = startWatch(tab.rootDir);
         seededPaths = new Set(state.files.keys());
         confirmedPaths = new Set();
-        state.subfoldersCache.clear();
-        loadSubfolders(state.folderFilter);
+        // Not cleared: tree nodes load their subfolders only when created.
+        for (const dir of [...state.subfoldersCache.keys()]) {
+          window.retriever.listSubfolders(dir).then((list) => state.subfoldersCache.set(dir, list));
+        }
         await watching;
         hydrateTags();
         hydrateGroups();
