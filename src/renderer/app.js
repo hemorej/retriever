@@ -993,6 +993,62 @@
         state.selection = state.selection.filter((p) => !gone.has(p));
         if (viewing && !compareMode.value) backToGrid();
       }
+      // Only the case of a path changed. Carries what points at the old spelling
+      // over to the new one, then restarts the watcher, which goes on reporting
+      // the old names otherwise.
+      function applyRecase(from, to) {
+        pendingRenames.delete(from);
+        const f = state.files.get(from);
+        if (f) {
+          noteDeparture(from, to);
+          state.files.delete(from);
+          Object.assign(f, { path: to, name: basename(to), dir: dirname(to) });
+          state.files.set(to, f);
+        }
+        if (persistedTags[from]) { persistedTags[to] = persistedTags[from]; delete persistedTags[from]; }
+        for (const g of state.groups) {
+          const m = g.memberPaths.indexOf(from);
+          if (m !== -1) g.memberPaths[m] = to;
+          if (g.keyPath === from) g.keyPath = to;
+        }
+        const i = state.selection.indexOf(from);
+        if (i !== -1) state.selection[i] = to;
+        if (state.noteEditPath === from) state.noteEditPath = to;
+        renameInCompare(from, to);
+        // The folders above it may be what was renamed.
+        const folder = (p) => (p && from.toLowerCase().startsWith(p.toLowerCase() + '/') ? to.slice(0, p.length) : p);
+        recaseFolders(folder);
+        scheduleResync();
+      }
+      function recaseFolders(rename) {
+        const expanded = Array.from(state.expandedFolders, rename);
+        state.expandedFolders.clear();
+        for (const p of expanded) state.expandedFolders.add(p);
+        const next = rename(state.folderFilter);
+        if (next !== state.folderFilter) selectFolder(next);
+      }
+      // Once per burst: a folder's rename reports every file in it.
+      let resyncTimer = null;
+      function scheduleResync() {
+        clearTimeout(resyncTimer);
+        resyncTimer = setTimeout(resyncWatch, 500);
+      }
+      // Rescans behind the current view: what is listed stays up until 'ready'
+      // drops whatever the scan didn't confirm.
+      async function resyncWatch() {
+        const tab = activeTab.value;
+        if (!tab || !tab.rootDir) return;
+        flushFsEvents();
+        const watching = startWatch(tab.rootDir);
+        seededPaths = new Set(state.files.keys());
+        confirmedPaths = new Set();
+        state.subfoldersCache.clear();
+        loadSubfolders(state.folderFilter);
+        await watching;
+        hydrateTags();
+        hydrateGroups();
+      }
+
       // `fresh` collects files that appeared live, as opposed to in a scan;
       // `gone` those that were deleted, `lost` those that may have been renamed.
       function applyFsEvent(evt, counts, fresh, gone, lost) {
@@ -1051,6 +1107,8 @@
             (evt.type === 'lost' ? lost : gone).add(evt.filePath);
           }
           counts[evt.type] += 1;
+        } else if (evt.type === 'recased') {
+          applyRecase(evt.from, evt.to);
         } else if (evt.type === 'moved') {
           if (confirmedPaths) confirmedPaths.add(evt.filePath); // re-confirms a seeded tile, like 'added'
           const prev = state.files.get(evt.from);
@@ -2043,7 +2101,12 @@
         const trimmed = (newName || '').trim();
         if (!p || !trimmed || trimmed === basename(p)) return;
         try {
-          await window.retriever.renameFile(p, trimmed);
+          const renamed = await window.retriever.renameFile(p, trimmed);
+          // A folder without photos reports nothing when only its case changes.
+          if (renamed.toLowerCase() === p.toLowerCase()) {
+            recaseFolders((dir) => (dir === p || dir.startsWith(p + '/') ? renamed + dir.slice(p.length) : dir));
+            scheduleResync();
+          }
           toast(`Renamed to "${trimmed}"`);
         } catch (e) { toast(e.message, 'error'); }
       }
