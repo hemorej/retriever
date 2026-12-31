@@ -437,10 +437,20 @@ app.whenReady().then(() => {
     sendFsEvent({ type: 'groups' });
   }
 
+  // Whether newPath only "exists" because the disk ignores case: it is the very
+  // file being renamed.
+  function isCaseRename(filePath, newPath) {
+    if (filePath.toLowerCase() !== newPath.toLowerCase()) return false;
+    const [a, b] = [fs.lstatSync(filePath), fs.lstatSync(newPath)];
+    if (a.ino !== b.ino || a.dev !== b.dev) return false;
+    // Listed under the new name too: a hard link, on a disk that heeds case.
+    return !fs.readdirSync(path.dirname(newPath)).includes(path.basename(newPath));
+  }
+
   // Renames a file or folder on disk and takes its records along.
   ipcMain.handle('rename-file', async (_event, { filePath, newName }) => {
     const newPath = path.join(path.dirname(filePath), newName);
-    if (fs.existsSync(newPath)) {
+    if (fs.existsSync(newPath) && !isCaseRename(filePath, newPath)) {
       throw new Error(`${newName} already exists in this folder`);
     }
     const rows = db.getRowsAt(database, filePath);

@@ -10,8 +10,8 @@ Every file has its own tags and note. A group lives in one folder.
 
 | # | Action | Tags and note | Group |
 |---|---|---|---|
-| R1 | Rename a file (app, Finder, or while the app is closed) | kept | kept |
-| R2 | Rename or move a folder | kept, each on the same file even among identical ones | kept |
+| R1 | Rename a file (app, Finder, or while the app is closed), including its case only | kept | kept |
+| R2 | Rename or move a folder, including its case only | kept, each on the same file even among identical ones | kept |
 | M1 | Move some members of a group to another folder | kept | movers leave |
 | M2 | Move all members together to one folder | kept | kept |
 | C1 | Copy or duplicate (app or Finder) | copy gets its own; editing either leaves the other alone | copy not joined; original unchanged |
@@ -22,6 +22,9 @@ Every file has its own tags and note. A group lives in one folder.
 | D2 | Delete outside the app | record kept dormant, for the file that returns or reappears elsewhere | leaves |
 
 A group left with fewer than two files on hand is dissolved.
+
+A case-only rename must also leave one tile per file: no ghost under the old
+name.
 
 ## Priorities
 
@@ -42,4 +45,6 @@ A group left with fewer than two files on hand is dissolved.
   it look like a copy.
 - A file edited and renamed while its folder isn't watched can't be matched.
 - A file moved to a folder is matched when that folder is next opened.
+- A folder with no photos anywhere in it, renamed in Finder by case only, keeps
+  its old spelling in the tree until a rescan.
 - `_originals/` backups made by metadata stripping are copies (C1).

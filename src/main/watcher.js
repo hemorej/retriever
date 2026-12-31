@@ -24,6 +24,7 @@ function isImage(filePath) {
  *   { type: 'added',   filePath, size, mtimeMs, tags, note }
  *   { type: 'changed', filePath, size, mtimeMs }
  *   { type: 'removed', filePath, tracked: false }   — untracked file deleted
+ *   { type: 'recased', from, to }                   — only the case of a path changed
  *   { type: 'lost',    filePath, fileId }           — tracked file deleted
  *   { type: 'moved',   filePath, from, fileId, size, mtimeMs, tags, note } — new file matched a lost row
  *   { type: 'tags',    filePath, tags }             — a changed file turned out to be tracked
@@ -125,6 +126,10 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   const origClose = watcher.close.bind(watcher);
   watcher.close = () => { closed = true; return origClose(); };
 
+  // Lowercased path -> the path as listed. chokidar never reports the old name
+  // of a case-only rename on a disk that ignores case, so it is spotted here.
+  const listed = new Map();
+
   const changeTimers = new Map(); // filePath -> debounce timer for 'change'
 
   // What the UI shows for a row.
@@ -181,6 +186,10 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       return; // vanished between the event and the stat; unlink will follow
     }
     const { size, mtimeMs } = st;
+    const key = filePath.toLowerCase();
+    const prior = listed.get(key);
+    listed.set(key, filePath);
+    if (prior && prior !== filePath && isRecased(prior, filePath)) onEvent({ type: 'recased', from: prior, to: filePath });
     // A failure here (file mid-write, EMFILE) must never swallow the file.
     let match = {};
     try { match = await identify(filePath, st); } catch (err) {
@@ -360,6 +369,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     if (!isImage(filePath)) return;
 
     clearTimeout(changeTimers.get(filePath));
+    if (listed.get(filePath.toLowerCase()) === filePath) listed.delete(filePath.toLowerCase());
     db.forgetCheckedHash(database, filePath);
     const alreadyReported = reportedLost.delete(filePath);
     const row = db.getByPath(database, filePath);
@@ -373,6 +383,21 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   }
 
   return watcher;
+}
+
+// Whether `from` is only the old spelling of `to`. Not so if a folder still
+// lists the old name: on a disk that heeds case, one may be a link to the other.
+function isRecased(from, to) {
+  try {
+    if (fs.realpathSync.native(from) !== fs.realpathSync.native(to)) return false;
+    for (let a = from, b = to; a !== b; a = path.dirname(a), b = path.dirname(b)) {
+      const name = path.basename(a);
+      if (name !== path.basename(b) && fs.readdirSync(path.dirname(a)).includes(name)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // Of rows that match by content, the one most likely to be filePath: same file

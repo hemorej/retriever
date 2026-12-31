@@ -53,7 +53,7 @@ isn't pure JS has to go through `src/preload/index.js` → IPC → main.
 - **`src/main/watcher.js`** — chokidar wrapped with the identity model
   (see below) and normalized into `{type, ...}` events forwarded to the
   renderer as a single `fs-event` IPC channel. Event types: `added`, `changed`,
-  `removed`, `lost`, `moved`, `tags`, `note`, `groups`, `ready`, `error`.
+  `removed`, `recased`, `lost`, `moved`, `tags`, `note`, `groups`, `ready`, `error`.
 - **`src/main/db.js`** — better-sqlite3, schema inline in the file. Tables:
   `files` (path, content hash, note), `tags`, `file_tags`, `groups`, `group_members`,
   `hash_checks` (cached hashes of untracked files).
