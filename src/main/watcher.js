@@ -38,8 +38,8 @@ function isImage(filePath) {
  * - While a tracked file stays at its path, an edit updates the row's hash.
  * - When a *tracked* file disappears (external move/rename/delete), its row
  *   is kept with path = NULL ("lost") rather than deleted.
- * - When a file appears with a tracked file's size, it is hashed. It may be a
- *   moved file (takes the row), a copy (gets a row of its own) or neither.
+ * - A file that appears with a tracked file's size is hashed if it could be a
+ *   moved file (takes the row) or a copy (gets a row of its own).
  */
 // Max concurrent full-file hashes. Every file the scan sees with a tracked
 // file's size is hashed; unbounded, that is hundreds of simultaneous read
@@ -67,6 +67,9 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   const onEvent = (evt) => { if (!closed) emit(evt); };
   const limitHash = createLimiter(MAX_CONCURRENT_HASHES);
   const pending = new Set(); // in-flight reconciliations; 'ready' waits on them
+  const matching = new Set(); // identifications that may still claim a row
+  const inPlace = new Set(); // tracked paths found on disk during the first scan
+  let scanned = false;
 
   const watcher = chokidar.watch(rootDir, {
     ignoreInitial: false,
@@ -143,6 +146,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     // 'added' is merely late.
     while (pending.size && !closed) await Promise.allSettled([...pending]);
     if (closed) return;
+    scanned = true;
     try {
       await reconcileMissing();
     } catch (err) { console.error('[watcher] reconcile failed', err); }
@@ -179,7 +183,10 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     const { size, mtimeMs } = st;
     // A failure here (file mid-write, EMFILE) must never swallow the file.
     let match = {};
-    try { match = await identify(filePath, st); } catch (err) { console.error('[watcher] identify failed for', filePath, err); }
+    try { match = await identify(filePath, st); } catch (err) {
+      console.error('[watcher] identify failed for', filePath, err);
+      match = { row: db.getByPath(database, filePath) };
+    }
     if (closed || !fs.existsSync(filePath)) return;
 
     const { row, movedFrom } = match;
@@ -193,6 +200,31 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   // The row of the file now at filePath, as { row, movedFrom }: movedFrom is
   // set when a lost row was re-attached. {} for a file that has none.
   async function identify(filePath, st) {
+    let done;
+    const turn = new Promise((resolve) => { done = resolve; });
+    matching.add(turn);
+    const settle = () => { matching.delete(turn); done(); };
+    try {
+      return await matchRow(filePath, st, settle);
+    } finally {
+      settle();
+    }
+  }
+
+  // Whether filePath could be a tracked file's move or copy: one of its size is
+  // lost, was tracked before filePath was written, or has left its path (which
+  // ctime alone doesn't show, as exFAT keeps it on rename).
+  async function mayBeTracked(filePath, { size, ctimeMs }) {
+    if (db.hasCandidate(database, size, ctimeMs)) return true;
+    for (const other of db.getPathsOfSize(database, size)) {
+      if (inPlace.has(other)) continue;
+      if (!await isCopyOf(other, filePath)) return true;
+      if (!scanned) inPlace.add(other);
+    }
+    return false;
+  }
+
+  async function matchRow(filePath, st, settle) {
     const { size, mtimeMs, ctimeMs } = st;
     const own = db.getByPath(database, filePath);
     if (own) {
@@ -202,7 +234,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     if (!size) return {}; // usually a file caught mid-write
 
     let hash = null;
-    if (db.hasSize(database, size)) {
+    if (await mayBeTracked(filePath, st)) {
       hash = db.getCheckedHash(database, filePath, size, ctimeMs);
       if (!hash) {
         hash = await limitHash(() => hashFile(filePath));
@@ -214,6 +246,14 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     const originals = [];
     for (const row of hash ? db.getAllByHash(database, hash) : []) {
       if (row.path && row.path !== filePath && await isCopyOf(row.path, filePath)) originals.push(row);
+    }
+    // A new file at a vacated path may be a rewrite of the one there, unless an
+    // identification already under way claims that row first.
+    const since = Date.now() - REWRITE_MS;
+    if (db.getLostAt(database, filePath, since)) {
+      hash = hash || await limitHash(() => hashFile(filePath));
+      settle(); // so that two of these don't wait on each other
+      await Promise.allSettled([...matching]);
     }
     if (closed) return {};
 
@@ -241,9 +281,9 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     const older = bestMatch(lost, filePath, (row) => row.lost_path);
     if (older) return claim(older);
 
-    const vacated = db.getLostAt(database, filePath, Date.now() - REWRITE_MS);
-    if (!vacated) return {};
-    db.updateContent(database, vacated.id, hash || await hashFile(filePath), size, mtimeMs);
+    const vacated = db.getLostAt(database, filePath, since);
+    if (!vacated || !hash) return {};
+    db.updateContent(database, vacated.id, hash, size, mtimeMs);
     return claim(vacated);
   }
 
@@ -348,13 +388,16 @@ function bestMatch(rows, filePath, pathOf) {
 
 // Whether a tracked file is still at trackedPath, making filePath a copy of it
 // rather than its new location. A path that can't be reached (permissions, an
-// unmounted drive) counts as still there; the same file under another name
-// (a case-only rename) doesn't count as a copy.
+// unmounted drive) counts as still there, as does a hard link or symlink to it;
+// the same file respelled by case alone is a rename, not a copy.
 async function isCopyOf(trackedPath, filePath) {
   if (isUnmounted(trackedPath)) return true;
   try {
-    const [a, b] = await Promise.all([fs.promises.stat(trackedPath), fs.promises.stat(filePath)]);
-    return a.ino !== b.ino || a.dev !== b.dev;
+    // bigint: exFAT inode numbers don't survive as JavaScript numbers.
+    const [a, b] = await Promise.all([trackedPath, filePath].map((p) => fs.promises.stat(p, { bigint: true })));
+    if (a.ino !== b.ino || a.dev !== b.dev) return true;
+    const real = await fs.promises.realpath(trackedPath); // as spelled on disk
+    return real === trackedPath || real.toLowerCase() !== trackedPath.toLowerCase();
   } catch (err) {
     return err.code !== 'ENOENT' && err.code !== 'ENOTDIR';
   }

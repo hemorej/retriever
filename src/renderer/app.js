@@ -1528,8 +1528,9 @@
           if (action === 'set' && paths.length > 50) toast(`Tagging ${paths.length} files…`, 'notice');
           const files = new Map(paths.map((p) => [p, state.files.get(p)]));
           const { done, failed } = await window.retriever.tagFiles(paths, action, name);
+          flushFsEvents(); // events sent before this reply must not undo it
           for (const { filePath: p, tags } of done) {
-            const f = files.get(p);
+            const f = state.files.get(p) || files.get(p);
             state.undoStack.push({ type: 'tags', path: p, prevTags: [...f.tags] });
             f.tags = tags;
             if (tags.length) persistedTags[p] = [...tags]; else delete persistedTags[p];
@@ -2657,11 +2658,12 @@
         const action = state.undoStack.pop();
         if (!action) { toast('Nothing to undo.', 'notice'); return; }
         if (action.type === 'tags') {
-          const f = state.files.get(action.path);
-          if (f) {
+          if (state.files.has(action.path)) {
             // Copied out of the reactive state: IPC can't clone a proxy.
             const tags = await window.retriever.restoreTags(action.path, [...action.prevTags]);
-            f.tags = tags;
+            flushFsEvents();
+            const f = state.files.get(action.path);
+            if (f) f.tags = tags;
             if (tags.length) persistedTags[action.path] = [...tags];
             else delete persistedTags[action.path];
           }

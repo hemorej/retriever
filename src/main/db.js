@@ -148,16 +148,21 @@ function getAllByHash(db, hash) {
   return db.prepare('SELECT * FROM files WHERE hash = ? ORDER BY path IS NOT NULL, id').all(hash);
 }
 
-// Whether any tracked file, present or lost, has this size. Called once per
-// file the watcher sees.
+// Whether a tracked file of this size is lost, or was tracked before `ctimeMs`.
+// Called once per file the watcher sees.
 const sizeStmts = new WeakMap();
-function hasSize(db, size) {
+function hasCandidate(db, size, ctimeMs) {
   let stmt = sizeStmts.get(db);
   if (!stmt) {
-    stmt = db.prepare('SELECT 1 FROM files WHERE size = ? LIMIT 1');
+    stmt = db.prepare('SELECT 1 FROM files WHERE size = ? AND (path IS NULL OR created_at < ?) LIMIT 1');
     sizeStmts.set(db, stmt);
   }
-  return !!stmt.get(size);
+  return !!stmt.get(size, ctimeMs);
+}
+
+// Paths of the present tracked files of this size.
+function getPathsOfSize(db, size) {
+  return db.prepare('SELECT path FROM files WHERE size = ? AND path IS NOT NULL').pluck().all(size);
 }
 
 function getCheckedHash(db, filePath, size, ctimeMs) {
@@ -223,14 +228,15 @@ function reattachPath(db, id, newPath, mtimeMs) {
 
 // Gives the copy at `to` the tags and note of the file at `from`, in a row of
 // its own so that editing one leaves the other alone, and so that it joins no
-// group. Returns the row, or null if the original has neither.
+// group. The row is made even if both are empty, so that the copy isn't taken
+// for a new one later. Returns it, or null if the original is untracked.
 function copyFile(db, from, to, { size, mtimeMs }) {
   return db.transaction(() => {
     // Whatever was recorded at `to` is about a file that is no longer there.
     db.prepare('DELETE FROM files WHERE path = ?').run(to);
     const source = getByPath(db, from);
-    const tags = source ? getTagsForFile(db, source.id) : [];
-    if (!source || (!tags.length && !source.note)) return null;
+    if (!source) return null;
+    const tags = getTagsForFile(db, source.id);
     const row = insertFile(db, { hash: source.hash, filePath: to, size, mtimeMs });
     for (const name of tags) addTag(db, row.id, name);
     setNote(db, row.id, source.note);
@@ -248,9 +254,11 @@ function getRowsAt(db, target) {
 // Follows the app renaming or moving `from` to `to`.
 function relocate(db, rows, from, to) {
   db.transaction(() => {
+    // Whatever else was recorded at `to` is about files no longer there.
+    const moving = new Set(rows.map((row) => row.id));
+    for (const { id } of getRowsAt(db, to)) if (!moving.has(id)) deleteFile(db, id);
     for (const { id, path: oldPath } of rows) {
       const newPath = to + oldPath.slice(from.length);
-      db.prepare('DELETE FROM files WHERE path = ? AND id != ?').run(newPath, id);
       db.prepare('UPDATE files SET path = ?, lost_at = NULL, lost_path = NULL WHERE id = ?').run(newPath, id);
     }
   })();
@@ -476,7 +484,8 @@ module.exports = {
   purge,
   setNote,
   getAllNotes,
-  hasSize,
+  hasCandidate,
+  getPathsOfSize,
   getCheckedHash,
   setCheckedHash,
   forgetCheckedHash,

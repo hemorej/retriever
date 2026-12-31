@@ -367,13 +367,13 @@ app.whenReady().then(() => {
   ipcMain.handle('get-all-notes', () => db.getAllNotes(database));
 
   // Saves (or, with a blank body, deletes) a file's own note.
-  ipcMain.handle('set-note', async (_event, { filePath, body }) => {
+  ipcMain.handle('set-note', (_event, { filePath, body }) => queueNoteSave(async () => {
     const note = body.trim();
     const row = note ? await ensureTracked(database, filePath) : db.getByPath(database, filePath);
     if (row) db.setNote(database, row.id, note);
     sendFsEvent({ type: 'note', filePath, note });
     return note;
-  });
+  }));
 
   // Preload runs sandboxed and can't require('os')/require('path') itself,
   // so the renderer asks main for these instead of reading them locally.
@@ -557,7 +557,10 @@ app.whenReady().then(() => {
         const originalsDir = path.join(path.dirname(filePath), '_originals');
         await fs.promises.mkdir(originalsDir, { recursive: true });
         const backupPath = path.join(originalsDir, path.basename(filePath));
-        if (!fs.existsSync(backupPath)) await fs.promises.copyFile(filePath, backupPath);
+        if (!fs.existsSync(backupPath)) {
+          await fs.promises.copyFile(filePath, backupPath);
+          await copyRecord(filePath, backupPath);
+        }
       }
       await fs.promises.writeFile(filePath, stripped);
       await rehash(filePath);
