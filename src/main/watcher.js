@@ -1,8 +1,8 @@
 const fs = require('fs');
 const chokidar = require('chokidar');
 const db = require('./db');
-const notes = require('./notes');
 const { hashFile, statAsync, missingPaths } = require('./hash');
+const path = require('path');
 const { createLimiter } = require('./limit');
 
 const DOTFILE = /(^|[/\\])\../;
@@ -19,37 +19,38 @@ function isImage(filePath) {
  * Watches rootDir for image files and reconciles the on-disk state against
  * the hash-identity DB.
  *
- * Emits normalized events through `onEvent` ('added' and 'moved' also carry the
- * image's { noteId, note }: null without one, absent while still being checked,
- * in which case a 'note' event follows if there is one):
- *   { type: 'added',   filePath, size, mtimeMs, tracked: false }
+ * Emits normalized events through `onEvent`. `tags` and `note` are the file's
+ * own ([] and '' for an untracked one):
+ *   { type: 'added',   filePath, size, mtimeMs, tags, note }
  *   { type: 'changed', filePath, size, mtimeMs }
  *   { type: 'removed', filePath, tracked: false }   — untracked file deleted
  *   { type: 'lost',    filePath, fileId }           — tracked file deleted
- *   { type: 'moved',   filePath, from, fileId, size, mtimeMs } — new file matched a lost row
- *   { type: 'note',    filePath, noteId, note }     — note found by reading the file
+ *   { type: 'moved',   filePath, from, fileId, size, mtimeMs, tags, note } — new file matched a lost row
+ *   { type: 'tags',    filePath, tags }             — a changed file turned out to be tracked
+ *   { type: 'note',    filePath, note }             — likewise
  *   { type: 'ready' }                               — initial scan finished
  *   { type: 'groups' }                              — files left; groups changed
  *   { type: 'error',   message, code }
  *
- * Identity model:
- * - Untagged files are never hashed or written to the DB — they're just
- *   reported to the UI as plain filesystem entries.
- * - A file only gets a DB row once the user tags/groups it (see
- *   ensureTracked below), at which point it gets hashed and inserted.
+ * Identity model (the rules are in REVIEW.md):
+ * - A file gets a DB row once the user tags, groups or notes it (see
+ *   ensureTracked below), or when it is a copy of one that has a row.
+ * - While a tracked file stays at its path, an edit updates the row's hash.
  * - When a *tracked* file disappears (external move/rename/delete), its row
- *   is kept with path = NULL ("lost") rather than deleted, so tags survive.
- * - When any file appears, if its size matches a currently-lost row, we hash
- *   it and compare; a match re-points that row's path (a "recovered" move).
- *   No match means it's an unrelated new file — left untracked until tagged.
+ *   is kept with path = NULL ("lost") rather than deleted.
+ * - When a file appears with a tracked file's size, it is hashed. It may be a
+ *   moved file (takes the row), a copy (gets a row of its own) or neither.
  */
-// Max concurrent full-file hashes. When a lost row exists, every same-size
-// file the scan sees is hashed; unbounded, that is hundreds of simultaneous
-// read streams (EMFILE) racing 'ready'.
+// Max concurrent full-file hashes. Every file the scan sees with a tracked
+// file's size is hashed; unbounded, that is hundreds of simultaneous read
+// streams (EMFILE) racing 'ready'.
 const MAX_CONCURRENT_HASHES = 4;
-// Note lookups run behind the scan and get their own, smaller budget, so they
-// never hold up the hashes that 'ready' waits for.
-const MAX_CONCURRENT_NOTE_HASHES = 2;
+// A row lost this recently is taken to be the other half of a rename or move.
+const RECENT_LOSS_MS = 30000;
+// A new file at a path just vacated is an editor's delete-and-rewrite save.
+const REWRITE_MS = 5000;
+// How long a changed file must be quiet before it is read.
+const CHANGE_SETTLE_MS = 500;
 
 // Whether filePath is on an external drive or network share that isn't mounted.
 // Its files aren't gone, so they must keep their paths: marking them lost means
@@ -65,8 +66,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   let closed = false;
   const onEvent = (evt) => { if (!closed) emit(evt); };
   const limitHash = createLimiter(MAX_CONCURRENT_HASHES);
-  const limitNotes = createLimiter(MAX_CONCURRENT_NOTE_HASHES);
-  const pending = new Set(); // in-flight handleAdd promises; 'ready' waits on them
+  const pending = new Set(); // in-flight reconciliations; 'ready' waits on them
 
   const watcher = chokidar.watch(rootDir, {
     ignoreInitial: false,
@@ -92,28 +92,8 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     // is corrected by the 'change' handler below.
   });
 
-  // db.markLost() nulls out a row's path column (that's what "lost" means
-  // in the schema), so by the time handleAdd re-queries db.getLost() the
-  // row's own `path` field can no longer say where it used to be. Track the
-  // pre-lost path here, keyed by row id, so a matching 'add' can report a
-  // real `from` in its 'moved' event instead of null.
-  const lastKnownPath = new Map();
   // Paths reported lost ahead of their unlink event (see loseRenamedRow).
   const reportedLost = new Set();
-
-  // A rename of a tracked file can reach us as add(new) BEFORE unlink(old).
-  // At add time nothing is lost yet, so the new path is reported as a plain
-  // untracked file; remember such adds briefly so handleUnlink can pair them.
-  const RECENT_ADD_MS = 30000;
-  const recentAdds = new Map(); // filePath -> { size, mtimeMs, at }, oldest first
-  // Runs for every file of a scan, so it stops at the first entry still fresh.
-  function expireRecentAdds() {
-    const cutoff = Date.now() - RECENT_ADD_MS;
-    for (const [p, r] of recentAdds) {
-      if (r.at >= cutoff) break;
-      recentAdds.delete(p);
-    }
-  }
 
   // Files that went missing may only have been renamed, so their groups are
   // settled once things have been quiet and any re-matching has finished.
@@ -142,27 +122,13 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   const origClose = watcher.close.bind(watcher);
   watcher.close = () => { closed = true; return origClose(); };
 
-  const noteTimers = new Map(); // filePath -> debounce timer for 'change'
-  const NONE = { noteId: null, note: null };
+  const changeTimers = new Map(); // filePath -> debounce timer for 'change'
 
-  // Reads the file if need be and reports its note in a 'note' event.
-  async function checkNote(filePath, size, mtimeMs) {
-    const limit = (fn) => limitNotes(() => (closed ? Promise.reject(new Error('watcher closed')) : fn()));
-    try {
-      const found = await notes.resolveNote(database, filePath, size, mtimeMs, limit);
-      onEvent({ type: 'note', filePath, ...(found || NONE) });
-    } catch (err) {
-      if (!closed) console.error('[watcher] note lookup failed for', filePath, err);
-    }
-  }
-
-  // The note fields for an 'added'/'moved' event. Never waits for a hash: the
-  // event must go out before the file's own unlink can overtake it.
-  function noteFields(filePath, size, mtimeMs) {
-    const { found, settled } = notes.peekNote(database, filePath, size, mtimeMs);
-    if (!settled) checkNote(filePath, size, mtimeMs);
-    return found || (settled ? NONE : {});
-  }
+  // What the UI shows for a row.
+  const fields = (row) => ({
+    tags: row ? db.getTagsForFile(database, row.id) : [],
+    note: (row && row.note) || '',
+  });
 
   watcher.on('add', (filePath, stats) => {
     track(handleAdd(filePath, stats)
@@ -179,7 +145,6 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     if (closed) return;
     try {
       await reconcileMissing();
-      await notes.pruneMissing(database, rootDir);
     } catch (err) { console.error('[watcher] reconcile failed', err); }
     onEvent({ type: 'ready' });
   });
@@ -196,139 +161,189 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
       const row = db.getByPath(database, filePath);
       if (!row || fs.existsSync(filePath)) continue; // moved on, or back again, while we were checking
       loseRow(row.id, filePath);
-      // Renamed while unwatched: the scan may already have reported the new name.
-      await rematchRecentAdd(row, filePath);
     }
   }
+
+  const statsOf = (st) => ({ size: st.size, mtimeMs: Math.round(st.mtimeMs), ctimeMs: Math.round(st.ctimeMs) });
 
   async function handleAdd(filePath, stats) {
     if (!isImage(filePath)) return;
     reportedLost.delete(filePath); // back again
 
-    let size, mtimeMs;
+    let st;
     try {
-      ({ size, mtimeMs } = stats ? { size: stats.size, mtimeMs: Math.round(stats.mtimeMs) } : await statAsync(filePath));
+      st = statsOf(stats || await fs.promises.stat(filePath));
     } catch {
       return; // vanished between the event and the stat; unlink will follow
     }
-    // A path with a row of its own can't take a lost one too (paths are unique),
-    // even when an identical copy of it has been lost.
-    const candidates = db.getByPath(database, filePath) ? [] : db.getLostBySize(database, size);
+    const { size, mtimeMs } = st;
+    // A failure here (file mid-write, EMFILE) must never swallow the file.
+    let match = {};
+    try { match = await identify(filePath, st); } catch (err) { console.error('[watcher] identify failed for', filePath, err); }
+    if (closed || !fs.existsSync(filePath)) return;
 
-    // A hash failure (file mid-write, EMFILE, vanished) must never swallow the
-    // file: fall through and report it as a plain added file.
+    const { row, movedFrom } = match;
+    if (movedFrom !== undefined) {
+      onEvent({ type: 'moved', filePath, from: movedFrom, fileId: row.id, size, mtimeMs, ...fields(row) });
+    } else {
+      onEvent({ type: 'added', filePath, size, mtimeMs, ...fields(row) });
+    }
+  }
+
+  // The row of the file now at filePath, as { row, movedFrom }: movedFrom is
+  // set when a lost row was re-attached. {} for a file that has none.
+  async function identify(filePath, st) {
+    const { size, mtimeMs, ctimeMs } = st;
+    const own = db.getByPath(database, filePath);
+    if (own) {
+      if (own.size === size && own.mtime_ms === mtimeMs) return { row: own };
+      if (!await followEdit(own, filePath, st)) return { row: db.getByPath(database, filePath) };
+    }
+    if (!size) return {}; // usually a file caught mid-write
+
     let hash = null;
-    if (candidates.length) {
-      try { hash = await limitHash(() => hashFile(filePath)); } catch { hash = null; }
+    if (db.hasSize(database, size)) {
+      hash = db.getCheckedHash(database, filePath, size, ctimeMs);
+      if (!hash) {
+        hash = await limitHash(() => hashFile(filePath));
+        db.setCheckedHash(database, filePath, hash, size, ctimeMs);
+      }
+      await loseRenamedRow(hash, filePath);
     }
-    if (hash !== null) await loseRenamedRow(hash, filePath);
-    if (closed) return;
-    const row = hash === null ? null : findLostRow(hash, filePath);
-    if (row) {
-      const from = lastKnownPath.get(row.id) ?? null;
-      lastKnownPath.delete(row.id);
+    // Rows with this content whose file is still where they say.
+    const originals = [];
+    for (const row of hash ? db.getAllByHash(database, hash) : []) {
+      if (row.path && row.path !== filePath && await isCopyOf(row.path, filePath)) originals.push(row);
+    }
+    if (closed) return {};
+
+    // No awaits from here, so two files can't claim the same row.
+    const current = db.getByPath(database, filePath);
+    if (current) return { row: current };
+    const lost = hash ? db.getAllByHash(database, hash).filter((row) => !row.path) : [];
+    const claim = (row) => {
       db.reattachPath(database, row.id, filePath, mtimeMs);
-      onEvent({
-        type: 'moved', filePath, from, fileId: row.id, size, mtimeMs,
-        tags: db.getTagsForFile(database, row.id), ...noteFields(filePath, size, mtimeMs),
-      });
-      return;
-    }
+      return { row: db.getById(database, row.id), movedFrom: row.lost_path };
+    };
+    // The one last seen right here, else the one that just left.
+    const returning = lost.find((row) => row.lost_path === filePath) || bestMatch(
+      lost.filter((row) => row.lost_at > Date.now() - RECENT_LOSS_MS), filePath, (row) => row.lost_path);
+    if (returning) return claim(returning);
 
-    expireRecentAdds();
-    recentAdds.delete(filePath); // re-adding moves it to the end
-    recentAdds.set(filePath, { size, mtimeMs, at: Date.now() });
-    onEvent({ type: 'added', filePath, size, mtimeMs, tracked: false, ...noteFields(filePath, size, mtimeMs) });
+    if (originals.length) {
+      // A copy was written after its original was tracked. An identical file
+      // that was already there before is left alone.
+      const source = bestMatch(originals.filter((row) => row.created_at < ctimeMs), filePath, (row) => row.path);
+      const copy = source && db.copyFile(database, source.path, filePath, st);
+      return copy ? { row: copy } : {};
+    }
+    // Moved between folders while neither was watched, or restored.
+    const older = bestMatch(lost, filePath, (row) => row.lost_path);
+    if (older) return claim(older);
+
+    const vacated = db.getLostAt(database, filePath, Date.now() - REWRITE_MS);
+    if (!vacated) return {};
+    db.updateContent(database, vacated.id, hash || await hashFile(filePath), size, mtimeMs);
+    return claim(vacated);
   }
 
-  // The new name of a renamed file can arrive before the old one's unlink. With
-  // an identical copy already lost, the new name would take the copy's row, so
-  // mark the renamed file's own row lost now, making it the latest to go.
+  // A tracked file was rewritten where it is: its row follows the new content.
+  // Unless that content belongs to a tracked file that is gone from elsewhere,
+  // i.e. another file was renamed over this one: then returns true, with the
+  // path's own row marked lost.
+  async function followEdit(row, filePath, { size, mtimeMs }) {
+    if (!size) return false;
+    const hash = await limitHash(() => hashFile(filePath));
+    if (closed || db.getById(database, row.id)?.path !== filePath) return false;
+    const replaced = hash !== row.hash && db.getAllByHash(database, hash).some((other) => (
+      other.path ? !isUnmounted(other.path) && !fs.existsSync(other.path) : other.lost_at > Date.now() - RECENT_LOSS_MS
+    ));
+    if (replaced) loseRow(row.id, filePath);
+    else db.updateContent(database, row.id, hash, size, mtimeMs);
+    return replaced;
+  }
+
+  // The new name of a renamed file can arrive before the old one's unlink, so
+  // mark the renamed file's row lost now.
   async function loseRenamedRow(hash, filePath) {
-    for (const { id, path: oldPath } of db.getAllByHash(database, hash)) {
-      if (!oldPath || oldPath === filePath || await isCopyOf(oldPath, filePath)) continue;
+    const rows = db.getAllByHash(database, hash).filter((row) => row.path && row.path !== filePath);
+    while (rows.length) {
+      const row = bestMatch(rows, filePath, (r) => r.path);
+      rows.splice(rows.indexOf(row), 1);
+      if (await isCopyOf(row.path, filePath)) continue;
       if (closed) return;
-      if (db.getById(database, id).path !== oldPath) continue; // its unlink came while we were checking
-      reportedLost.add(oldPath);
-      loseRow(id, oldPath);
+      if (db.getById(database, row.id).path !== row.path) continue; // its unlink came while we were checking
+      reportedLost.add(row.path);
+      loseRow(row.id, row.path);
       return;
     }
-  }
-
-  // The lost row a new file belongs to: the one last seen at that very path,
-  // otherwise the latest to go. Read after hashing, as rows may have been lost
-  // or claimed in the meantime.
-  function findLostRow(hash, filePath) {
-    if (db.getByPath(database, filePath)) return null;
-    const lost = db.getAllByHash(database, hash).filter((row) => !row.path);
-    return lost.find((row) => lastKnownPath.get(row.id) === filePath)
-      || lost.sort((a, b) => b.lost_at - a.lost_at)[0];
   }
 
   function loseRow(id, filePath) {
-    lastKnownPath.set(id, filePath);
     db.markLost(database, filePath);
     onEvent({ type: 'lost', filePath, fileId: id });
     noteDeparture(id, filePath);
   }
 
-  // Unlink-after-add half of a rename: find a just-reported untracked file with
-  // the same content and re-attach the lost row (and its tags) to it.
-  async function rematchRecentAdd(row, oldPath) {
-    expireRecentAdds();
-    for (const [newPath, r] of recentAdds) {
-      if (r.size !== row.size || newPath === oldPath) continue;
-      let hash;
-      try { hash = await limitHash(() => hashFile(newPath)); } catch { continue; }
-      if (closed) return;
-      if (db.getById(database, row.id).path) return; // claimed by another add meanwhile
-      if (hash !== row.hash || db.getByPath(database, newPath)) continue;
-      recentAdds.delete(newPath);
-      lastKnownPath.delete(row.id);
-      db.reattachPath(database, row.id, newPath, r.mtimeMs);
-      onEvent({ type: 'moved', filePath: newPath, from: oldPath, fileId: row.id, size: r.size, mtimeMs: r.mtimeMs, tags: db.getTagsForFile(database, row.id) });
-      return;
-    }
-  }
-
   async function handleChange(filePath, stats) {
     if (!isImage(filePath)) return;
     try {
-      const { size, mtimeMs } = stats ? { size: stats.size, mtimeMs: Math.round(stats.mtimeMs) } : await statAsync(filePath);
+      const { size, mtimeMs } = statsOf(stats || await fs.promises.stat(filePath));
       onEvent({ type: 'changed', filePath, size, mtimeMs });
-      // Wait for the writes to settle before hashing the new content.
-      clearTimeout(noteTimers.get(filePath));
-      noteTimers.set(filePath, setTimeout(async () => {
-        noteTimers.delete(filePath);
-        try {
-          const now = await statAsync(filePath);
-          await checkNote(filePath, now.size, now.mtimeMs);
-        } catch { /* gone again */ }
-      }, 500));
     } catch {
-      // Gone again; the unlink event covers it.
+      return; // gone again; the unlink event covers it
     }
+    // Wait for the writes to settle before reading the new content. A large
+    // copy is only recognised here, having been added while half written.
+    clearTimeout(changeTimers.get(filePath));
+    changeTimers.set(filePath, setTimeout(() => {
+      changeTimers.delete(filePath);
+      if (closed) return;
+      track((async () => {
+        const st = statsOf(await fs.promises.stat(filePath));
+        const { row, movedFrom } = await identify(filePath, st);
+        if (!row) return;
+        if (movedFrom !== undefined) {
+          onEvent({ type: 'moved', filePath, from: movedFrom, fileId: row.id, size: st.size, mtimeMs: st.mtimeMs, ...fields(row) });
+        } else {
+          const { tags, note } = fields(row);
+          onEvent({ type: 'tags', filePath, tags });
+          onEvent({ type: 'note', filePath, note });
+        }
+      })().catch((err) => {
+        if (err.code !== 'ENOENT') console.error('[watcher] change failed for', filePath, err);
+      }));
+    }, CHANGE_SETTLE_MS));
   }
 
   function handleUnlink(filePath) {
     if (!isImage(filePath)) return;
 
-    recentAdds.delete(filePath);
+    clearTimeout(changeTimers.get(filePath));
+    db.forgetCheckedHash(database, filePath);
     const alreadyReported = reportedLost.delete(filePath);
-    // Delayed so that an editor's delete-and-rewrite save keeps its note.
-    setTimeout(() => notes.forgetIfDeleted(database, rootDir, filePath), 5000);
     const row = db.getByPath(database, filePath);
     if (row && isUnmounted(filePath)) {
       onEvent({ type: 'lost', filePath, fileId: row.id }); // unavailable, but still tracked here
     } else if (row) {
       loseRow(row.id, filePath);
-      track(rematchRecentAdd(row, filePath).catch((err) => console.error('[watcher] rematch failed', err)));
     } else if (!alreadyReported) {
       onEvent({ type: 'removed', filePath, tracked: false });
     }
   }
 
   return watcher;
+}
+
+// Of rows that match by content, the one most likely to be filePath: same file
+// name, then same folder name, then the latest to be lost.
+function bestMatch(rows, filePath, pathOf) {
+  const score = (row) => {
+    const other = pathOf(row) || '';
+    return (path.basename(other) === path.basename(filePath) ? 2 : 0)
+      + (path.basename(path.dirname(other)) === path.basename(path.dirname(filePath)) ? 1 : 0);
+  };
+  return [...rows].sort((a, b) => score(b) - score(a) || (b.lost_at || 0) - (a.lost_at || 0))[0];
 }
 
 // Whether a tracked file is still at trackedPath, making filePath a copy of it
@@ -345,25 +360,14 @@ async function isCopyOf(trackedPath, filePath) {
   }
 }
 
-// Called when the user tags/groups a file that doesn't have a DB row yet.
-// This is the only place a file gets hashed proactively. An identical copy of a
-// tracked file gets a row of its own, so it takes neither tags nor group.
+// Called when the user tags, groups or notes a file that doesn't have a row
+// yet. It starts afresh: the watcher has already matched moved files and copies.
 async function ensureTracked(database, filePath) {
   const existing = db.getByPath(database, filePath);
   if (existing) return existing;
 
   const { size, mtimeMs } = await statAsync(filePath);
   const hash = await hashFile(filePath);
-
-  for (const { id, path: trackedPath } of db.getAllByHash(database, hash)) {
-    if (trackedPath && await isCopyOf(trackedPath, filePath)) continue;
-    // Lost or renamed: re-point it, unless it was claimed while we were checking.
-    const now = db.getById(database, id);
-    if (now.path && now.path !== trackedPath) continue;
-    db.reattachPath(database, id, filePath, mtimeMs);
-    return db.getById(database, id);
-  }
-
   return db.getByPath(database, filePath) || db.insertFile(database, { hash, filePath, size, mtimeMs });
 }
 

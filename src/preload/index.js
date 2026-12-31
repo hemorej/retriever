@@ -15,7 +15,7 @@ contextBridge.exposeInMainWorld('retriever', {
   removeFromGroup: (groupId, filePaths) => ipcRenderer.invoke('remove-from-group', { groupId, filePaths }),
   getAllGroups: () => ipcRenderer.invoke('get-all-groups'),
   getAllNotes: () => ipcRenderer.invoke('get-all-notes'),
-  setNote: (filePath, body, knownId, candidates) => ipcRenderer.invoke('set-note', { filePath, body, knownId, candidates }),
+  setNote: (filePath, body) => ipcRenderer.invoke('set-note', { filePath, body }),
   getLostFiles: () => ipcRenderer.invoke('get-lost-files'),
   getFileInfo: (filePath) => ipcRenderer.invoke('get-file-info', filePath),
   getDimensions: (filePaths) => ipcRenderer.invoke('get-dimensions', filePaths),
