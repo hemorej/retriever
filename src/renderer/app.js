@@ -944,6 +944,7 @@
           flushFsEvents(); // events sent before this reply must not undo it
           setFileNote(p, note);
           state.noteDrafts.delete(from);
+          state.noteDrafts.delete(p);
           return note;
         } catch (e) {
           state.noteDrafts.set(from, body);
@@ -993,28 +994,48 @@
         state.selection = state.selection.filter((p) => !gone.has(p));
         if (viewing && !compareMode.value) backToGrid();
       }
-      // Only the case of a path changed. Carries what points at the old spelling
-      // over to the new one, then restarts the watcher, which goes on reporting
-      // the old names otherwise.
-      function applyRecase(from, to) {
-        pendingRenames.delete(from);
-        const f = state.files.get(from);
-        if (f) {
-          noteDeparture(from, to);
-          state.files.delete(from);
-          Object.assign(f, { path: to, name: basename(to), dir: dirname(to) });
-          state.files.set(to, f);
-        }
-        if (persistedTags[from]) { persistedTags[to] = persistedTags[from]; delete persistedTags[from]; }
+      // Carries whatever is kept by path over to a file's new one.
+      function followRename(from, to) {
+        noteDeparture(from, to);
+        // Group members are listed by path, so follow the file or it drops out of its group.
         for (const g of state.groups) {
           const m = g.memberPaths.indexOf(from);
           if (m !== -1) g.memberPaths[m] = to;
           if (g.keyPath === from) g.keyPath = to;
         }
-        const i = state.selection.indexOf(from);
-        if (i !== -1) state.selection[i] = to;
-        if (state.noteEditPath === from) state.noteEditPath = to;
+        for (const list of [state.selection, ...state.tabs.map((t) => t.sheet.selected)]) {
+          const i = list.indexOf(from);
+          if (i !== -1) list[i] = to;
+        }
         renameInCompare(from, to);
+        if (state.noteEditPath === from) state.noteEditPath = to;
+        if (state.noteDrafts.has(from)) {
+          state.noteDrafts.set(to, state.noteDrafts.get(from));
+          state.noteDrafts.delete(from);
+        }
+        if (state.rotations[from]) state.rotations[to] = state.rotations[from];
+        delete state.rotations[from];
+        for (const a of state.undoStack) if (a.path === from) a.path = to;
+      }
+      // A file is no longer at p: follows it if the app renamed it, else adds it to `missing`.
+      function followOrDrop(p, missing) {
+        const renamedTo = pendingRenames.get(p);
+        pendingRenames.delete(p);
+        if (renamedTo) followRename(p, renamedTo); else missing.add(p);
+      }
+      // Only the case of a path changed. Carries what points at the old spelling
+      // over to the new one, then restarts the watcher, which goes on reporting
+      // the old names otherwise.
+      function applyRecase(from, to) {
+        pendingRenames.delete(from);
+        followRename(from, to);
+        const f = state.files.get(from);
+        if (f) {
+          state.files.delete(from);
+          Object.assign(f, { path: to, name: basename(to), dir: dirname(to) });
+          state.files.set(to, f);
+        }
+        if (persistedTags[from]) { persistedTags[to] = persistedTags[from]; delete persistedTags[from]; }
         // The folders above it may be what was renamed.
         const folder = (p) => (p && from.toLowerCase().startsWith(p.toLowerCase() + '/') ? to.slice(0, p.length) : p);
         recaseFolders(folder);
@@ -1112,15 +1133,7 @@
           // moved, but either way it's gone from here, so the tile goes too.
           noteDeparture(evt.filePath);
           state.files.delete(evt.filePath);
-          const renamedTo = pendingRenames.get(evt.filePath);
-          if (renamedTo) {
-            pendingRenames.delete(evt.filePath);
-            const i = state.selection.indexOf(evt.filePath);
-            if (i !== -1) state.selection[i] = renamedTo;
-            renameInCompare(evt.filePath, renamedTo);
-          } else {
-            (evt.type === 'lost' ? lost : gone).add(evt.filePath);
-          }
+          followOrDrop(evt.filePath, evt.type === 'lost' ? lost : gone);
           counts[evt.type] += 1;
         } else if (evt.type === 'recased') {
           applyRecase(evt.from, evt.to);
@@ -1130,8 +1143,7 @@
           const known = prev || state.files.get(evt.filePath); // the new path's 'added' can come first
           if (!known && !scanning && !departed.has(evt.from)) fresh.push(evt.filePath);
           const meta = known || { path: evt.filePath, tags: [], addedAt: Date.now(), info: null, dims: null };
-          noteDeparture(evt.from, evt.filePath);
-          if (state.noteEditPath === evt.from) state.noteEditPath = evt.filePath;
+          followRename(evt.from, evt.filePath);
           state.files.delete(evt.from);
           meta.path = evt.filePath;
           meta.name = basename(evt.filePath);
@@ -1145,15 +1157,6 @@
           if (evt.tags.length) persistedTags[evt.filePath] = [...evt.tags];
           state.files.set(evt.filePath, meta);
           setFileNote(evt.filePath, evt.note);
-          // Group members are listed by path, so follow the file or it drops out of its group.
-          for (const g of state.groups) {
-            const m = g.memberPaths.indexOf(evt.from);
-            if (m !== -1) g.memberPaths[m] = evt.filePath;
-            if (g.keyPath === evt.from) g.keyPath = evt.filePath;
-          }
-          const i = state.selection.indexOf(evt.from);
-          if (i !== -1) state.selection[i] = evt.filePath;
-          renameInCompare(evt.from, evt.filePath);
           counts.moved += 1;
         } else if (evt.type === 'ready') {
           scanning = false;
@@ -1164,7 +1167,7 @@
             for (const p of seededPaths) {
               if (confirmedPaths.has(p)) continue;
               noteDeparture(p);
-              if (state.files.delete(p)) gone.add(p);
+              if (state.files.delete(p)) followOrDrop(p, gone);
             }
             seededPaths = null;
             confirmedPaths = null;
@@ -1961,6 +1964,7 @@
       // expected new path so the `removed` handler can carry the selection over.
       async function renameTracked(p, newName) {
         const newPath = dirname(p) + '/' + newName;
+        if (newPath === p) return p;
         pendingRenames.set(p, newPath);
         try {
           return await window.retriever.renameFile(p, newName);
