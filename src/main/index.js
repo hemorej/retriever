@@ -442,7 +442,9 @@ app.whenReady().then(() => {
   function isCaseRename(filePath, newPath) {
     if (filePath.toLowerCase() !== newPath.toLowerCase()) return false;
     const [a, b] = [fs.lstatSync(filePath), fs.lstatSync(newPath)];
-    return a.ino === b.ino && a.dev === b.dev;
+    if (a.ino !== b.ino || a.dev !== b.dev) return false;
+    // Listed under the new name too: a hard link, on a disk that heeds case.
+    return !fs.readdirSync(path.dirname(newPath)).includes(path.basename(newPath));
   }
 
   // Renames a file or folder on disk and takes its records along.

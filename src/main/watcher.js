@@ -185,7 +185,7 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
     const key = filePath.toLowerCase();
     const prior = listed.get(key);
     listed.set(key, filePath);
-    if (prior && prior !== filePath && isSamePath(prior, filePath)) onEvent({ type: 'recased', from: prior, to: filePath });
+    if (prior && prior !== filePath && isRecased(prior, filePath)) onEvent({ type: 'recased', from: prior, to: filePath });
     // A failure here (file mid-write, EMFILE) must never swallow the file.
     let match = {};
     try { match = await identify(filePath, st); } catch (err) { console.error('[watcher] identify failed for', filePath, err); }
@@ -345,11 +345,16 @@ function createWatcher({ rootDir, database, onEvent: emit }) {
   return watcher;
 }
 
-// Whether two spellings lead to the one file on disk. (Two hard links whose
-// names differ only in case are not.)
-function isSamePath(a, b) {
+// Whether `from` is only the old spelling of `to`. Not so if a folder still
+// lists the old name: on a disk that heeds case, one may be a link to the other.
+function isRecased(from, to) {
   try {
-    return fs.realpathSync.native(a) === fs.realpathSync.native(b);
+    if (fs.realpathSync.native(from) !== fs.realpathSync.native(to)) return false;
+    for (let a = from, b = to; a !== b; a = path.dirname(a), b = path.dirname(b)) {
+      const name = path.basename(a);
+      if (name !== path.basename(b) && fs.readdirSync(path.dirname(a)).includes(name)) return false;
+    }
+    return true;
   } catch {
     return false;
   }
