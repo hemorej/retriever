@@ -33,3 +33,5 @@ overrides:
   # GHSA-3c99-vr5j-vjcc / GHSA-3p46-7fcv-8jh8 / GHSA-qxm3-8v55-5657: fixed in 8.2.4.
   tar@7: '^8.2.4'
   tar@8: '^8.2.4'
+  # GHSA-rfgr-cjwv-66j6: fixed in 7.8.6. Remove once parents resolve >=7.8.6 on their own.
+  'semver@>=7.0.0 <7.8.6': '^7.8.6'
